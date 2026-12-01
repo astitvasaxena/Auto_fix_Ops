@@ -664,8 +664,11 @@ def candidate_values(spec: dict, current: str, request: Optional[str], effective
     upper = int(cur * effective_factor)   # the same cap PatchGenerator applies
     raw = [cur * m for m in CANDIDATE_MULTIPLIERS if m <= effective_factor + 1e-9]
     if spec["resource"] == "memory":
-        # format_memory() writes whole Gi at or above 1Gi, so round down to a value it can express.
-        values = [int(v // unit) * unit for v in raw for unit in [_MIB * 1024 if v >= _MIB * 1024 else _MIB]]
+        # A limit already given in Gi keeps whole-Gi menu values. A limit below 1Gi keeps Mi values even
+        # when they pass 1Gi (800Mi -> 1000Mi, 1200Mi, 1600Mi): rounding those down to 1Gi offered a
+        # value too small to leave the headroom that recovery verification needs.
+        unit = _MIB * 1024 if cur >= _MIB * 1024 else _MIB
+        values = [int(v // unit) * unit for v in raw]
     else:
         values = [int(v) for v in raw]
     if rule_value:
