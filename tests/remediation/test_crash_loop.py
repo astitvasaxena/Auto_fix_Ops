@@ -342,9 +342,10 @@ def test_all_three_chaos_faults_are_real_scoped_and_expire():
     leak = k8s_chaos.inject(cfg, target, "memory_leak", runner=cluster, now=now, env={"CHAOS_TTL_MINUTES": "20"})
     assert (leak["leak_mb_per_min"], cluster.chaos_mb, cluster.chaos["CPU_DEMAND_MILLICORES"]) == (40, 0, "0")
     assert cluster.chaos["CHAOS_EXPIRES_AT"] == str(int(now + 20 * 60))
-    cpu = k8s_chaos.inject(cfg, target, "cpu_spike", runner=cluster, now=now)
+    ttl_30 = {"CHAOS_TTL_MINUTES": "30"}     # explicit: independent of a local .env (e.g. a 60-minute demo TTL)
+    cpu = k8s_chaos.inject(cfg, target, "cpu_spike", runner=cluster, now=now, env=ttl_30)
     assert cpu["cpu_demand_millicores"] == 650 and cluster.chaos["LEAK_MB_PER_MIN"] == "0"   # 130% of 500m
-    crash = k8s_chaos.inject(cfg, target, "crash_loop", runner=cluster, now=now)
+    crash = k8s_chaos.inject(cfg, target, "crash_loop", runner=cluster, now=now, env=ttl_30)
     assert crash["startup_memory_mb"] == 100 and cluster.chaos["CPU_DEMAND_MILLICORES"] == "0"
     st = k8s_chaos.status(cfg, target, runner=cluster, now=now + 60)
     assert st["active"] and st["active_faults"] == ["crash_loop"] and st["seconds_left"] == 30 * 60 - 60
@@ -429,6 +430,394 @@ def test_high_memory_path_is_unchanged():
     print("✅ PASS: the usage-based HIGH_MEMORY path still offers 125Mi (unchanged)")
 
 
+# ─── Analyst action selection: a feature flag is turned off only for a measured leak ───
+
+def _analyst_context(growth, **cluster):
+    """The analyst's view of a crash loop as diagnose_incident builds it (process telemetry + Kubernetes)."""
+    ev = _evidence(**cluster)
+    doc = {"metrics": {"cpu": [{"value": [1, "0.0"]}], "memory": [{"value": [1, str(45 * 1024 ** 2)]}]},
+           "telemetry": {"source": "process_metrics", "memory_growth_mib_per_min": growth},
+           "target_pod": "autofixops-target-app", "kubernetes": ev}
+    return build_analysis_context("i-crash", "TargetAppDown", "critical", {"labels": LABELS}, doc,
+                                  ContextSummarizer.summarize(doc)), ev
+
+
+def _analyse(ctx, action, target="RESPONSE_CACHE_ENABLED", incident_type="CRASH_LOOP"):
+    """Runs AIDiagnosisEngine.analyze_incident with a model that classifies `incident_type` and recommends `action`."""
+    from langchain_core.runnables import RunnableLambda
+    from engine.ai_diagnostics import AIDiagnosisEngine
+
+    answer = json.dumps({
+        "incident_summary": "The target container keeps restarting and is OOMKilled.", "incident_type": incident_type,
+        "observed_evidence": ["CrashLoopBackOff", "OOMKilled"], "retrieved_runbook_evidence": [],
+        "root_cause_analysis": "Resource constraint (inference).", "reasoning": ["OOMKilled at start-up"],
+        "recommended_remediation": "See proposed action.",
+        "proposed_action": {"type": action, "target": target, "rationale": "model rationale"},
+        "confidence": 0.9, "risk_impact": {"level": "MEDIUM", "description": "Service down."}})
+    prompts = []
+    llm = RunnableLambda(lambda p: prompts.append(p.to_string()) or answer)
+    report = AIDiagnosisEngine(llm=llm).analyze_incident(ctx, {"root_cause_classification": "CRASH_LOOP_BACKOFF"}, [],
+                                                         {"status": "no_relevant_runbook", "min_score": 0.35})
+    return report, prompts[0]
+
+
+def test_flags_reach_the_analyst_only_with_a_measured_leak():
+    ctx, _ = _analyst_context(0.0)
+    assert "feature_flags" not in ctx["kubernetes"]["summary"], ctx["kubernetes"]["summary"]
+    assert ctx["kubernetes"]["summary"]["last_termination_reason"] == "OOMKilled"   # all other evidence kept
+    _, prompt = _analyse(ctx, "INCREASE_MEMORY_LIMIT", "autofixops-target-app")
+    assert "RESPONSE_CACHE_ENABLED\": \"true" not in prompt and '"feature_flags"' not in prompt
+    for growth in (None, 4.9):
+        assert "feature_flags" not in _analyst_context(growth)[0]["kubernetes"]["summary"]
+    leak, _ = _analyst_context(12.0)
+    assert leak["kubernetes"]["summary"]["feature_flags"] == {"RESPONSE_CACHE_ENABLED": "true"}
+    print("✅ PASS: feature flags are shown to the analyst only when memory is measured growing (>= 5 MiB/min)")
+
+
+def test_flag_without_a_leak_is_corrected_to_memory_for_an_oomkilled_crash_loop():
+    # The b74dc40c case: OOMKilled 3x at 200Mi, growth 0.0, flag "true"; the model said DISABLE_FEATURE_FLAG.
+    ctx, ev = _analyst_context(0.0, restarts=3, memory="200Mi")
+    report, _ = _analyse(ctx, "DISABLE_FEATURE_FLAG")
+    action, fix = report["proposed_action"], report["action_correction"]
+    assert action["type"] == "INCREASE_MEMORY_LIMIT" and action["target"] == "autofixops-target-app", action
+    assert "Corrected by AutoFixOps code" in action["rationale"] and "3 restarts" in action["rationale"]
+    assert fix["applied"] and fix["by"] == "code" and fix["rule"] == "FLAG_WITHOUT_LEAK_BUT_OOMKILLED"
+    assert fix["from"]["type"] == "DISABLE_FEATURE_FLAG" and fix["from"]["target"] == "RESPONSE_CACHE_ENABLED"
+    assert fix["evidence"] == {"memory_growth_mib_per_min": 0.0, "leak_threshold_mib_per_min": 5.0,
+                               "last_termination_reason": "OOMKilled", "restart_count": 3, "oom_min_restarts": 2,
+                               "live_memory_limit": "200Mi"}
+    assert report["evidence_sources"]["proposed_action"] == "code_correction_of_llm_recommendation"
+    print("✅ PASS: DISABLE_FEATURE_FLAG without a leak + repeated OOMKilled → INCREASE_MEMORY_LIMIT, recorded")
+
+
+def test_corrected_action_still_passes_every_proposer_gate():
+    ctx, ev = _analyst_context(0.0)                                       # 100Mi manifest in the temp repo
+    report, _ = _analyse(ctx, "DISABLE_FEATURE_FLAG")
+    corrected = _crash_report()
+    corrected["proposed_action"] = report["proposed_action"]
+    result, _, SF, _ = _run(ev, report=corrected)
+    assert result["status"] == pp.VALIDATED, (result["reason_code"], result.get("reason_detail"))
+    assert base._rows(SF)[0].proposed_values["new_value"] == "200Mi"      # bounded 2x maximum, as before
+    # The uncorrected recommendation is still refused by the proposer: no gate was relaxed.
+    result, _, _, _ = _run(ev, report=_crash_report(action="DISABLE_FEATURE_FLAG"))
+    assert (result["status"], result["reason_code"]) == (pp.NOT_GENERATED, "INSUFFICIENT_EVIDENCE"), result
+    # A corrected action whose OOM evidence does not match the manifest is refused as before.
+    _, mismatch = _analyst_context(0.0, memory="300Mi")
+    result, _, _, _ = _run(mismatch, report=_crash_report())
+    assert result["status"] == pp.NOT_GENERATED, result
+    print("✅ PASS: the corrected action goes through the unchanged proposer gates (VALIDATED 100Mi -> 200Mi)")
+
+
+def test_flag_without_a_leak_or_oomkilled_is_escalated_and_real_leaks_are_kept():
+    ctx, _ = _analyst_context(0.0, reason="Error", exit_code=1)
+    report, _ = _analyse(ctx, "DISABLE_FEATURE_FLAG")
+    assert report["proposed_action"]["type"] == "ESCALATE" and report["action_correction"]["rule"] == "FLAG_WITHOUT_LEAK"
+    ctx, _ = _analyst_context(0.0, restarts=1)                            # one OOM kill is not repeated
+    assert _analyse(ctx, "DISABLE_FEATURE_FLAG")[0]["proposed_action"]["type"] == "ESCALATE"
+    ctx, _ = _analyst_context(None)                                       # growth not measured: no leak evidence
+    assert _analyse(ctx, "DISABLE_FEATURE_FLAG")[0]["proposed_action"]["type"] == "INCREASE_MEMORY_LIMIT"
+    leak, _ = _analyst_context(12.0)                                      # a measured leak: the model's choice stands
+    report, _ = _analyse(leak, "DISABLE_FEATURE_FLAG")
+    assert report["proposed_action"]["type"] == "DISABLE_FEATURE_FLAG" and report["action_correction"] is None
+    assert report["evidence_sources"]["proposed_action"] == "llm_recommendation"
+    for other in ("INCREASE_MEMORY_LIMIT", "ESCALATE", "INCREASE_CPU_LIMIT"):        # with full OOM evidence
+        report, _ = _analyse(_analyst_context(0.0)[0], other, "autofixops-target-app")
+        assert report["proposed_action"]["type"] == other and report["action_correction"] is None, other
+    print("✅ PASS: no leak and no repeated OOMKilled → ESCALATE; real leaks and other actions are left untouched")
+
+
+# ─── RESTART_POD / ROLLBACK_DEPLOYMENT for an OOM-killed crash loop (incident 7323d938) ───
+
+MANIFEST_200 = base.MANIFEST_LF.replace('memory: "100Mi"', 'memory: "200Mi"', 1)
+
+
+def _run_200(ev, report):
+    """Proposer run against a manifest whose limit is 200Mi (the live demo baseline)."""
+    raw = {"labels": LABELS, "raw_context": {"telemetry": {"memory_available": False}, "kubernetes": ev}}
+    return base.run_case(report=report, raw_payload=raw, llm=base.MenuStubLLM(), manifest=MANIFEST_200)
+
+
+def test_restart_or_rollback_for_an_oomkilled_crash_loop_is_corrected_to_memory():
+    ctx, _ = _analyst_context(0.0, restarts=3, memory="200Mi")                    # 7323d938's evidence
+    for original in ("RESTART_POD", "ROLLBACK_DEPLOYMENT"):
+        report, _ = _analyse(ctx, original, "autofixops-target-app")
+        action, fix = report["proposed_action"], report["action_correction"]
+        assert action["type"] == "INCREASE_MEMORY_LIMIT" and action["target"] == "autofixops-target-app", original
+        assert fix["applied"] and fix["by"] == "code" and fix["rule"] == f"{original}_BUT_OOMKILLED"
+        assert fix["from"] == {"type": original, "target": "autofixops-target-app", "rationale": "model rationale"}
+        assert fix["to"] == action and fix["reason"] == action["rationale"]
+        assert f"the model recommended {original}" in fix["reason"] and "same 200Mi memory limit" in fix["reason"]
+        assert fix["evidence"] == {"memory_growth_mib_per_min": 0.0, "leak_threshold_mib_per_min": 5.0,
+                                   "last_termination_reason": "OOMKilled", "restart_count": 3, "oom_min_restarts": 2,
+                                   "live_memory_limit": "200Mi"}
+        assert report["evidence_sources"]["proposed_action"] == "code_correction_of_llm_recommendation"
+    print("✅ PASS: RESTART_POD / ROLLBACK_DEPLOYMENT + OOMKilled x3, no leak → INCREASE_MEMORY_LIMIT, recorded")
+
+
+def test_escalate_is_never_converted_and_flag_correction_is_unchanged():
+    ctx, _ = _analyst_context(0.0, restarts=3, memory="200Mi")
+    report, _ = _analyse(ctx, "ESCALATE", "autofixops-target-app")
+    assert report["proposed_action"]["type"] == "ESCALATE" and report["action_correction"] is None
+    report, _ = _analyse(ctx, "DISABLE_FEATURE_FLAG")
+    assert report["proposed_action"]["type"] == "INCREASE_MEMORY_LIMIT"
+    assert report["action_correction"]["rule"] == "FLAG_WITHOUT_LEAK_BUT_OOMKILLED"
+    ctx, _ = _analyst_context(0.0, reason="Error", exit_code=1)
+    assert _analyse(ctx, "DISABLE_FEATURE_FLAG")[0]["proposed_action"]["type"] == "ESCALATE"
+    assert _analyse(ctx, "ESCALATE", "x")[0]["action_correction"] is None
+    print("✅ PASS: ESCALATE is never changed; DISABLE_FEATURE_FLAG correction behaves as before")
+
+
+def test_restart_or_rollback_without_oom_evidence_or_with_a_leak_are_kept():
+    cases = {"one restart": dict(restarts=1), "no restarts": dict(restarts=0),
+             "terminated with Error": dict(reason="Error", exit_code=1), "no termination recorded": dict(reason=None)}
+    for name, cluster in cases.items():
+        ctx, _ = _analyst_context(0.0, **cluster)
+        for original in ("RESTART_POD", "ROLLBACK_DEPLOYMENT"):
+            report, _ = _analyse(ctx, original, "autofixops-target-app")
+            assert report["proposed_action"]["type"] == original and report["action_correction"] is None, (name, original)
+    leak, _ = _analyst_context(12.0, restarts=3)                                  # a genuine leak, OOM-killed
+    for original in ("RESTART_POD", "ROLLBACK_DEPLOYMENT", "DISABLE_FEATURE_FLAG"):
+        report, _ = _analyse(leak, original, "autofixops-target-app")
+        assert report["proposed_action"]["type"] == original and report["action_correction"] is None, original
+    print("✅ PASS: without repeated OOMKilled evidence, or with a measured leak, the model's action is kept")
+
+
+def test_corrected_restart_passes_the_proposer_and_the_original_is_still_refused():
+    ctx, ev = _analyst_context(0.0, restarts=3, memory="200Mi")
+    for original in ("RESTART_POD", "ROLLBACK_DEPLOYMENT"):
+        report, _ = _analyse(ctx, original, "autofixops-target-app")
+        corrected = _crash_report()
+        corrected["proposed_action"] = report["proposed_action"]
+        result, _, SF, _ = _run_200(ev, corrected)
+        assert result["status"] == pp.VALIDATED, (original, result["reason_code"], result.get("reason_detail"))
+        row = base._rows(SF)[0]
+        assert (row.proposed_values["old_value"], row.proposed_values["new_value"]) == ("200Mi", "400Mi")
+        assert row.candidates["values"] == ["400Mi"]
+        result, _, _, _ = _run_200(ev, _crash_report(action=original))                # uncorrected, straight in
+        assert (result["status"], result["reason_code"]) == (pp.NOT_GENERATED, "UNSUPPORTED_ACTION"), result
+    print("✅ PASS: corrected → VALIDATED 200Mi → 400Mi by the unchanged proposer; RESTART_POD/ROLLBACK still refused")
+
+
+# ─── Rule-engine hint for crash loops ───
+
+def test_rule_engine_hint_for_an_oom_crash_loop_states_the_evidence():
+    from engine.baseline import OOM_CRASH_MIN_RESTARTS, RuleBasedDiagnosisEngine
+
+    assert OOM_CRASH_MIN_RESTARTS == pp.OOM_MIN_RESTARTS
+    rules = RuleBasedDiagnosisEngine()
+
+    def hint(growth=0.0, **cluster):
+        ev = _evidence(**cluster)
+        return rules.analyze("TargetAppDown", {"kubernetes": ev, "telemetry": {"memory_growth_mib_per_min": growth},
+                                               "target_pod": "autofixops-target-app"})
+
+    v = hint(restarts=3, memory="200Mi")
+    assert v["root_cause_classification"] == "CRASH_LOOP_BACKOFF"
+    assert v["action"] == {"type": "INCREASE_MEMORY_LIMIT", "target": "autofixops-target-app", "patch_value": "400Mi"}
+    assert "Liveness failures triggered" not in v["reasoning"] and "0 liveness probe failure(s)" in v["reasoning"]
+    assert "OOMKilled (exit code 137) with 3 restarts at its 200Mi memory limit" in v["reasoning"]
+    for name in ("TargetAppCrashLoop", "CrashLoopBackOff", "PodCrashLooping"):        # every crash-loop alert
+        verdict = rules.analyze(name, {"kubernetes": _evidence(), "telemetry": {}})
+        assert verdict["action"]["type"] == "INCREASE_MEMORY_LIMIT", name
+    # Not an OOM crash loop: no memory recommendation, and no claim about liveness probes.
+    for cluster in (dict(restarts=1), dict(reason="Error", exit_code=1)):
+        v = hint(**cluster)
+        assert v["action"]["type"] == "ROLLBACK_DEPLOYMENT" and "Liveness failures triggered" not in v["reasoning"]
+    assert "Liveness failures triggered" not in rules.analyze("TargetAppDown", {})["reasoning"]
+    # A genuine leak still gets the leak verdict (flag off), never a larger limit.
+    v = hint(growth=12.0, restarts=3)
+    assert (v["root_cause_classification"], v["action"]["type"]) == ("MEMORY_LEAK_OOM_RISK", "DISABLE_FEATURE_FLAG")
+    v = hint(growth=12.0, restarts=3, flag="false")
+    assert v["action"]["type"] != "INCREASE_MEMORY_LIMIT"
+    print("✅ PASS: the crash-loop hint states the OOM evidence and recommends a supported memory increase")
+
+
+# ─── Analyst classification: a down target that is OOM-killed in CrashLoopBackOff is a crash loop ───
+
+def test_target_down_with_crashloopbackoff_and_repeated_oomkilled_is_reclassified():
+    # Replay run 1 of b74dc40c: TARGET_APP_DOWN for CrashLoopBackOff + OOMKilled x3 at 200Mi.
+    ctx, _ = _analyst_context(0.0, restarts=3, memory="200Mi")
+    report, _ = _analyse(ctx, "INCREASE_MEMORY_LIMIT", "autofixops-target-app", incident_type="TARGET_APP_DOWN")
+    fix = report["classification_correction"]
+    assert report["incident_type"] == "CRASH_LOOP"
+    assert fix["applied"] and fix["by"] == "code" and fix["rule"] == "TARGET_DOWN_BUT_OOMKILLED_CRASH_LOOP"
+    assert (fix["from"], fix["to"]) == ("TARGET_APP_DOWN", "CRASH_LOOP")            # the model's classification is kept
+    assert fix["evidence"] == {"waiting_reason": "CrashLoopBackOff", "last_termination_reason": "OOMKilled",
+                               "last_exit_code": 137, "restart_count": 3, "oom_min_restarts": 2,
+                               "live_memory_limit": "200Mi"}
+    assert "CrashLoopBackOff" in fix["reason"] and "3 restarts" in fix["reason"]
+    assert report["evidence_sources"]["incident_type"] == "code_correction_of_llm_classification"
+    assert report["action_correction"] is None                                      # the action was already right
+    print("✅ PASS: TARGET_APP_DOWN + CrashLoopBackOff + OOMKilled x3 → CRASH_LOOP, original kept with evidence")
+
+
+def test_classification_is_kept_when_either_evidence_condition_is_missing():
+    cases = {
+        "running, not in CrashLoopBackOff": dict(waiting=None),
+        "other waiting reason": dict(waiting="ImagePullBackOff"),
+        "only one restart": dict(restarts=1),
+        "no restarts": dict(restarts=0),
+        "terminated with Error, not OOMKilled": dict(reason="Error", exit_code=1),
+        "no termination recorded": dict(reason=None),
+    }
+    for name, cluster in cases.items():
+        ctx, _ = _analyst_context(0.0, **cluster)
+        report, _ = _analyse(ctx, "ESCALATE", "autofixops-target-app", incident_type="TARGET_APP_DOWN")
+        assert report["incident_type"] == "TARGET_APP_DOWN" and report["classification_correction"] is None, name
+        assert report["evidence_sources"]["incident_type"] == "llm_inference", name
+    ctx, _ = _analyst_context(0.0)                                                   # full crash-loop evidence...
+    for other in ("CRASH_LOOP", "HIGH_MEMORY", "HIGH_CPU", "DEPLOYMENT_FAILURE", "UNKNOWN"):
+        report, _ = _analyse(ctx, "ESCALATE", "autofixops-target-app", incident_type=other)
+        assert report["incident_type"] == other and report["classification_correction"] is None, other   # ...only TARGET_APP_DOWN changes
+    no_k8s = {k: v for k, v in ctx.items() if k != "kubernetes"}                     # no Kubernetes evidence at all
+    report, _ = _analyse(no_k8s, "ESCALATE", "autofixops-target-app", incident_type="TARGET_APP_DOWN")
+    assert report["incident_type"] == "TARGET_APP_DOWN" and report["classification_correction"] is None
+    print("✅ PASS: without CrashLoopBackOff AND >= 2 OOMKilled restarts (or for any other type) nothing is reclassified")
+
+
+def test_reclassified_report_passes_the_unchanged_proposer_gates():
+    ctx, ev = _analyst_context(0.0)                                                  # OOMKilled x4 at the 100Mi manifest
+    report, _ = _analyse(ctx, "INCREASE_MEMORY_LIMIT", "autofixops-target-app", incident_type="TARGET_APP_DOWN")
+    fixed = _crash_report(incident_type=report["incident_type"])
+    result, _, SF, _ = _run(ev, report=fixed)
+    assert result["status"] == pp.VALIDATED and base._rows(SF)[0].proposed_values["new_value"] == "200Mi", result
+    # The uncorrected classification is still refused by the proposer: the gate itself is unchanged.
+    result, _, _, _ = _run(ev, report=_crash_report(incident_type="TARGET_APP_DOWN"))
+    assert (result["status"], result["reason_code"]) == (pp.NOT_GENERATED, "INCONSISTENT_DIAGNOSIS"), result
+    # Both corrections together (wrong type and wrong action) still end in a validated memory increase.
+    report, _ = _analyse(ctx, "DISABLE_FEATURE_FLAG", incident_type="TARGET_APP_DOWN")
+    assert (report["incident_type"], report["proposed_action"]["type"]) == ("CRASH_LOOP", "INCREASE_MEMORY_LIMIT")
+    both = _crash_report(incident_type=report["incident_type"])
+    both["proposed_action"] = report["proposed_action"]
+    assert _run(ev, report=both)[0]["status"] == pp.VALIDATED
+    print("✅ PASS: the reclassified report is VALIDATED by the unchanged proposer; uncorrected it is still refused")
+
+
+# ─── Alert deduplication: a resolved outage never absorbs the next one ───
+
+def _post_alerts(SF, *alerts):
+    from unittest.mock import MagicMock, patch
+
+    from fastapi.testclient import TestClient
+
+    import api.main as api_main
+    from api.database import get_db
+
+    def _get_db():
+        db = SF()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    api_main.app.dependency_overrides[get_db] = _get_db
+    try:
+        with patch.object(api_main, "is_system_disabled", lambda: False), \
+             patch.object(api_main, "get_default_project_id", lambda: None), \
+             patch.object(api_main, "emit_sync", lambda *a, **k: None), \
+             patch.object(api_main.build_incident_context, "apply_async", MagicMock()):
+            client = TestClient(api_main.app)
+            return [client.post("/api/v1/alerts", json=a).json() for a in alerts]
+    finally:
+        api_main.app.dependency_overrides.pop(get_db, None)
+
+
+def _am(name, status="firing", starts="2026-11-29T08:35:36Z", ends=None):
+    alert = {"status": status, "startsAt": starts, "annotations": {},
+             "labels": {**LABELS, "alertname": name, "severity": "critical"}}
+    if ends:
+        alert["endsAt"] = ends
+    return {"receiver": "autofixops-webhook", "status": status, "externalURL": "http://am", "version": "4",
+            "groupKey": name, "alerts": [alert]}
+
+
+def _incidents(SF):
+    from api.models import Incident
+
+    db = SF()
+    try:
+        return db.query(Incident).order_by(Incident.created_at).all()
+    finally:
+        db.close()
+
+
+def test_new_outage_after_a_resolved_alert_creates_a_new_incident():
+    SF = base._factory()
+    first, repeat, resolved, again = _post_alerts(
+        SF, _am("TargetAppDown"), _am("TargetAppDown"),                                 # repeat notification
+        _am("TargetAppDown", "resolved", ends="2026-11-29T09:07:00.123456789Z"),
+        _am("TargetAppDown", starts="2026-11-29T12:26:00.433Z"))
+    incidents = _incidents(SF)
+    assert len(incidents) == 2, [(i.alert_name, i.status) for i in incidents]
+    old, new = incidents
+    assert repeat["processed_incidents"] == first["processed_incidents"] == [str(old.id)]
+    assert again["processed_incidents"] == [str(new.id)] and new.id != old.id
+    assert old.alert_resolved_at is not None and new.alert_resolved_at is None
+    assert old.alert_resolved_at.isoformat() == "2026-11-29T09:07:00.123456"           # endsAt, ns -> µs
+    assert any(e.get("alert_event") == "ALERT_RESOLVED" for e in old.status_timeline)
+    assert all(e.get("event") == "NOTE" for e in old.status_timeline if e.get("alert_event"))   # never a status
+    print("✅ PASS: firing → resolved → firing again (later startsAt) opens a new incident; repeats still merge")
+
+
+def test_alerts_of_one_ongoing_outage_still_merge():
+    SF = base._factory()
+    start = "2026-11-29T12:26:00Z"
+    _post_alerts(SF, _am("TargetAppDown", starts=start), _am("TargetAppCrashLoop", starts="2026-11-29T12:26:30Z"),
+                 _am("TargetAppCrashLoop", "resolved", ends="2026-11-29T12:40:00Z"),   # one alert of the group clears...
+                 _am("TargetAppDown", starts=start))                        # ...while the outage goes on
+    assert len(_incidents(SF)) == 1, [(i.alert_name, i.status) for i in _incidents(SF)]
+    # A resolve of the incident's own alert, followed by a re-notification of that same firing episode
+    # (same startsAt) is still the same outage.
+    SF2 = base._factory()
+    _post_alerts(SF2, _am("TargetAppDown", starts=start), _am("TargetAppDown", "resolved", ends="2026-11-29T12:40:00Z"),
+                 _am("TargetAppDown", starts=start))
+    assert len(_incidents(SF2)) == 1
+    # After a resolve, an alert without a usable startsAt cannot be shown to be the old outage: new incident.
+    SF3 = base._factory()
+    _post_alerts(SF3, _am("TargetAppDown", starts=start), _am("TargetAppDown", "resolved", ends="2026-11-29T12:40:00Z"),
+                 _am("TargetAppDown", starts=None))
+    assert len(_incidents(SF3)) == 2
+    print("✅ PASS: alerts from one ongoing outage (same group, same episode) still share one incident")
+
+
+def test_one_cpu_fault_with_a_metric_dip_stays_one_incident():
+    # What Alertmanager sends for one CPU fault now that keep_firing_for holds the alerts through a dip
+    # (tests/remediation/promtool_alert_rules.test.yml): the same firing episodes again and again,
+    # never a resolve. Times are those of the 30 Nov rehearsal (incidents d95ae7c3 and 28a78b85).
+    starved, high = "2026-11-30T10:30:06.433Z", "2026-11-30T10:29:51.433Z"
+    SF = base._factory()
+    replies = _post_alerts(SF, _am("TargetAppCPUStarved", starts=starved), _am("HighCPUUsage", starts=high),
+                           _am("TargetAppCPUStarved", starts=starved),          # re-notified during the dip
+                           _am("HighCPUUsage", starts=high), _am("TargetAppCPUStarved", starts=starved))
+    (incident,) = _incidents(SF)
+    assert {tuple(r["processed_incidents"]) for r in replies} == {(str(incident.id),)}
+    assert incident.alert_resolved_at is None and incident.alert_name == "TargetAppCPUStarved"
+    # What it sent before the fix: a resolve during the dip and a later start. The API cannot tell that
+    # from a relapse, so it opens a second incident; the alert must not resolve in the first place.
+    SF2 = base._factory()
+    _post_alerts(SF2, _am("TargetAppCPUStarved", starts=starved),
+                 _am("TargetAppCPUStarved", "resolved", ends="2026-11-30T10:36:36.433Z"),
+                 _am("TargetAppCPUStarved", starts="2026-11-30T10:37:36.433Z"))
+    assert len(_incidents(SF2)) == 2
+    # A genuinely new outage after a real recovery (resolved at the end of keep_firing_for) still opens one.
+    SF3 = base._factory()
+    _post_alerts(SF3, _am("TargetAppCPUStarved", starts=starved), _am("HighCPUUsage", starts=high),
+                 _am("TargetAppCPUStarved", "resolved", ends="2026-11-30T11:31:06.433Z"),
+                 _am("TargetAppCPUStarved", starts="2026-11-30T13:00:06.433Z"))
+    old, new = _incidents(SF3)
+    assert old.alert_resolved_at is not None and new.alert_resolved_at is None and new.id != old.id
+    print("✅ PASS: one CPU fault held firing through a dip is one incident; a new outage after recovery is a new one")
+
+
+def test_absorbed_alerts_are_visible_on_the_incident_timeline():
+    SF = base._factory()
+    _post_alerts(SF, _am("TargetAppDown"), _am("TargetAppCrashLoop", starts="2026-11-29T08:36:00Z"))
+    (incident,) = _incidents(SF)
+    notes = [e for e in incident.status_timeline if e.get("alert_event") == "ALERT_MERGED"]
+    assert len(notes) == 1 and "TargetAppCrashLoop" in notes[0]["note"], incident.status_timeline
+    print("✅ PASS: an alert merged into an existing incident is recorded on that incident's timeline")
+
+
 # ─── Chaos ───
 
 def test_chaos_injection_is_scoped_and_reversible():
@@ -476,7 +865,63 @@ def test_chaos_api_is_opt_in_local_json_and_creates_no_incident():
         for fault in ("memory_leak", "cpu_spike"):
             assert local.post("/api/v1/chaos/kubernetes", json={**body, "fault": fault}).status_code == 200
     assert calls == [("autofixops/autofixops-target-app", f) for f in ("crash_loop", "memory_leak", "cpu_spike")]
-    print("✅ PASS: Kubernetes chaos API is opt-in, local/token only, JSON only, fixed faults, no incident")
+    print("✅ PASS: Kubernetes chaos API is opt-in, local only, JSON only, fixed faults, no incident")
+
+
+def test_chaos_api_needs_no_token_locally_and_a_valid_token_remotely():
+    import os
+    import uuid
+    from unittest.mock import patch
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from api import remediation as api_module
+
+    app = FastAPI()
+    app.include_router(api_module.router)
+    local = TestClient(app, base_url="http://127.0.0.1:8010", client=("127.0.0.1", 5000))
+    remote = TestClient(app, base_url="http://127.0.0.1:8010", client=("10.0.0.9", 5000))
+    url, token = "/api/v1/chaos/kubernetes", "0123456789abcdef0123"
+    body = {"fault": "crash_loop", "confirmation": "CONFIRM"}
+    calls = []
+    fake = lambda cfg, target, fault: calls.append(fault) or {"fault": fault}
+    fake_reset = lambda cfg, target: calls.append("reset") or {"fault": "reset"}
+    with patch.dict(os.environ, {**ENV, "CHAOS_K8S_ENABLED": "true", "APPROVER_TOKENS": f"alice:{token}"}), \
+         patch.object(k8s_chaos, "inject", fake), patch.object(k8s_chaos, "reset", fake_reset), \
+         patch("api.config_helpers.is_system_disabled", lambda: False):
+        # Approver tokens are configured, and a local request still needs none.
+        assert local.post(url, json=body).status_code == 200
+        assert local.post(url, json=body, headers={"Origin": "http://localhost:3000"}).status_code == 200
+        assert local.post(url, json={**body, "fault": "reset"}).status_code == 200            # Reset chaos: same policy
+        # Not this machine (the hosted deployment behind nginx): only with a valid approver token.
+        assert remote.post(url, json=body).status_code == 401
+        assert remote.post(url, json=body, headers={"Authorization": "Bearer wrong-token-000000000"}).status_code == 401
+        assert remote.post(url, json=body, headers={"Authorization": f"Bearer {token}"}).status_code == 200
+        done = list(calls)
+        # A page on another origin, a rebound Host, a non-JSON body, a missing CONFIRM: refused.
+        assert local.post(url, json=body, headers={"Origin": "http://attacker.example"}).status_code == 403
+        assert local.post(url, json=body, headers={"Host": "attacker.example:8010"}).status_code == 403
+        assert local.post(url, data=body).status_code == 415
+        assert local.post(url, content='{"fault": "crash_loop", "confirmation": "CONFIRM"}',
+                          headers={"Content-Type": "text/plain"}).status_code == 415
+        assert local.post(url, json={**body, "confirmation": "confirm"}).status_code == 400
+        assert local.post(url, json={"fault": "crash_loop"}).status_code == 422
+        assert calls == done == ["crash_loop", "crash_loop", "reset", "crash_loop"]            # nothing else ran
+        # Every other protected operation still needs the approver token, from this machine too.
+        incident = uuid.uuid4()
+        for path, payload in ((f"/api/v1/incidents/{incident}/remediation/approve", {"proposal_id": str(uuid.uuid4())}),
+                              (f"/api/v1/incidents/{incident}/remediation/reject", {"proposal_id": str(uuid.uuid4()), "reason": "x"}),
+                              (f"/api/v1/incidents/{incident}/remediation/deploy", {}),
+                              (f"/api/v1/incidents/{incident}/remediation/advance", {}),
+                              (f"/api/v1/incidents/{incident}/close", {"reason": "x"})):
+            assert local.post(path, json=payload).status_code == 401, path
+    with patch.dict(os.environ, {**ENV, "CHAOS_K8S_ENABLED": "true"}), patch.object(k8s_chaos, "inject", fake),          patch("api.config_helpers.is_system_disabled", lambda: False):
+        os.environ.pop("APPROVER_TOKENS", None)
+        assert remote.post(url, json=body).status_code == 403       # no tokens configured: this machine only
+        assert remote.post(url, json=body, headers={"Authorization": f"Bearer {token}"}).status_code == 403
+    print("✅ PASS: chaos needs no token locally and a valid token remotely; foreign-origin/non-JSON refused; approvals, "
+          "deployment authorization, advance and close still need the approver token")
 
 
 if __name__ == "__main__":

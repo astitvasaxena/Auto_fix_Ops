@@ -91,6 +91,9 @@ class Incident(Base):
     created_at = Column(DateTime, default=datetime.datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.datetime.utcnow, onupdate=datetime.datetime.utcnow)
     resolved_at = Column(DateTime, nullable=True)
+    # When Alertmanager reported this incident's own alert resolved (its endsAt, UTC). An alert that
+    # starts after this is a new outage and must not be merged into this incident.
+    alert_resolved_at = Column(DateTime, nullable=True)
     status_timeline = Column(JSON, default=list)
 
     # Relationships
@@ -183,18 +186,34 @@ class SystemConfig(Base):
     """
     Global system configuration — kill switch, mode control.
     Exactly one row (id='global'). Checked at top of every Celery task.
+    A row created without an explicit mode is SHADOW (fail closed: nothing is applied automatically).
     """
     __tablename__ = "system_config"
 
     id = Column(String, primary_key=True, default="global")
     system_mode = Column(
         Enum(SystemMode, name="system_mode"),
-        default=SystemMode.ACTIVE,
+        default=SystemMode.SHADOW,
         nullable=False
     )
     disabled_reason = Column(Text, nullable=True)
     disabled_at = Column(DateTime, nullable=True)
     updated_at = Column(DateTime, default=datetime.datetime.utcnow, onupdate=datetime.datetime.utcnow)
+
+
+class SystemModeChange(Base):
+    """
+    Append-only record of every system mode change: who (as verified by the API), why, from where.
+    New table: created by create_all at API startup (no ALTER needed).
+    """
+    __tablename__ = "system_mode_changes"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    changed_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
+    from_mode = Column(String(16), nullable=True)
+    to_mode = Column(String(16), nullable=False)
+    reason = Column(Text, nullable=True)
+    actor = Column(JSON, nullable=True)   # authenticated, identity, source, client_host, user_agent, origin, referer
 
 
 class ServiceAccount(Base):

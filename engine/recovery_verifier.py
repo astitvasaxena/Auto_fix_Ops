@@ -23,7 +23,8 @@ A check that cannot be evaluated (e.g. Prometheus unreachable) counts as failed.
 
 A CPU limit or a feature-flag change is verified for at least DELAYED_FAULT_MIN_STABILIZATION_S:
 the faults they fix (work piling up under a CPU limit, a leak) take a minute or more to show again,
-so a shorter window could pass without proving anything.
+so a shorter window could pass without proving anything. A CPU limit change also gets
+CPU_ALERT_KEEP_FIRING_S more time: its alerts keep firing that long after the CPU recovers.
 """
 
 import os
@@ -37,6 +38,9 @@ from engine.telemetry import DEFAULT_SCRAPE_JOB, LEAK_GROWTH_MIB_PER_MIN
 
 HEADROOM_MAX_UTILISATION = 0.80
 DELAYED_FAULT_MIN_STABILIZATION_S = 180
+# keep_firing_for of HighCPUUsage and TargetAppCPUStarved (monitoring/alert_rules.yml): alert_cleared
+# cannot pass until this long after a CPU fix has ended the starvation.
+CPU_ALERT_KEEP_FIRING_S = 120
 MIN_GROWTH_DATA_S = 60          # memory_stable needs this much data from after the deployment
 MAX_GROWTH_WINDOW_S = 300
 # Health through the API server's service proxy (works when NodePorts are not published on the host,
@@ -79,11 +83,15 @@ def verify_config(env=None) -> VerifyConfig:
 
 def windows_for(t: Target, cfg: VerifyConfig) -> tuple:
     """(stabilization_s, timeout_s) for this change: the configured values, raised for CPU limits
-    and feature flags to DELAYED_FAULT_MIN_STABILIZATION_S (and the timeout to leave room for it)."""
+    and feature flags to DELAYED_FAULT_MIN_STABILIZATION_S (and the timeout to leave room for it,
+    plus CPU_ALERT_KEEP_FIRING_S, because their alerts clear that much later: keep_firing_for)."""
     if t.resource not in ("cpu", "env"):
         return cfg.stabilization_s, cfg.timeout_s
     stabilization = max(cfg.stabilization_s, DELAYED_FAULT_MIN_STABILIZATION_S)
-    return stabilization, max(cfg.timeout_s, stabilization + 2 * MIN_GROWTH_DATA_S + cfg.interval_s * 3)
+    # Both the CPU alerts and the memory-leak alert (fixed by a feature flag) keep firing for 2 minutes.
+    keep_firing = CPU_ALERT_KEEP_FIRING_S
+    return stabilization, max(cfg.timeout_s,
+                              stabilization + 2 * MIN_GROWTH_DATA_S + cfg.interval_s * 3 + keep_firing)
 
 
 def _check(name: str, ok: bool, detail: str) -> dict:

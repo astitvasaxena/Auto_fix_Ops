@@ -1,6 +1,7 @@
 import os
 import re
 import json
+import math
 import logging
 import datetime
 import time as _time
@@ -13,6 +14,7 @@ from langchain_core.output_parsers import PydanticOutputParser
 from .summarizer import IncidentSummary
 from . import debug_trace as _dt
 from .k8s_evidence import prompt_view as k8s_prompt_view
+from .telemetry import LEAK_GROWTH_MIB_PER_MIN
 
 logger = logging.getLogger("autofixops")
 
@@ -146,6 +148,141 @@ def _split_identifier(name: str) -> str:
     return re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", name).strip()
 
 
+def _real(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def memory_growing(incident_context: Optional[Dict[str, Any]]) -> bool:
+    """Code-measured memory growth (engine.telemetry) at or above the leak threshold."""
+    growth = (((incident_context or {}).get("telemetry")) or {}).get("memory_growth_mib_per_min")
+    return _real(growth) and growth >= LEAK_GROWTH_MIB_PER_MIN
+
+
+# Model actions that cannot fix a container OOM-killed at its memory limit without a leak, and that the
+# Stage 2 proposer cannot carry out for it (RESTART_POD and ROLLBACK_DEPLOYMENT are never proposed;
+# DISABLE_FEATURE_FLAG needs a measured leak). ESCALATE and every other action are never changed.
+CORRECTABLE_ACTIONS = ("DISABLE_FEATURE_FLAG", "RESTART_POD", "ROLLBACK_DEPLOYMENT")
+
+
+def correct_proposed_action(data: Dict[str, Any], incident_context: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Deterministic, evidence-based check of the model's recommended action (code-collected evidence only).
+
+    Applies only to CORRECTABLE_ACTIONS, and only when memory is NOT measured growing at least
+    LEAK_GROWTH_MIB_PER_MIN (a genuine leak keeps the model's action). Then:
+      - Kubernetes reports the container's last termination OOMKilled with at least the proposer's
+        OOM_MIN_RESTARTS restarts (prompt rule 6): the action becomes INCREASE_MEMORY_LIMIT;
+      - otherwise DISABLE_FEATURE_FLAG (which needs a leak, prompt rule 7) becomes ESCALATE, and
+        RESTART_POD / ROLLBACK_DEPLOYMENT are kept as the model gave them.
+    ESCALATE is never changed. Updates `data["proposed_action"]` in place and returns the correction
+    record (original and corrected action, evidence, reason; stored in the report and shown on the
+    dashboard), or None. Only the recommendation changes; every proposer and policy gate still applies.
+    """
+    action = data.get("proposed_action") or {}
+    original = action.get("type")
+    if original not in CORRECTABLE_ACTIONS or memory_growing(incident_context):
+        return None
+    from .patch_proposer import OOM_MIN_RESTARTS   # lazy: patch_proposer imports this module
+
+    growth = ((incident_context.get("telemetry") or {}).get("memory_growth_mib_per_min"))
+    k8s = ((incident_context.get("kubernetes") or {}).get("summary")) or {}
+    restarts, reason, limit = k8s.get("restart_count"), k8s.get("last_termination_reason"), k8s.get("live_memory_limit")
+    oom = (reason == "OOMKilled" and isinstance(restarts, int) and not isinstance(restarts, bool)
+           and restarts >= OOM_MIN_RESTARTS)
+    growth_text = f"{growth:g} MiB/min" if _real(growth) else "not measured"
+    no_leak = f"memory is not growing ({growth_text}; a leak needs at least {LEAK_GROWTH_MIB_PER_MIN:g} MiB/min)"
+    why_not = {
+        "DISABLE_FEATURE_FLAG": f"{no_leak}, so turning a feature off does not apply",
+        "RESTART_POD": f"a restart runs the container again with the same {limit} memory limit; {no_leak}",
+        "ROLLBACK_DEPLOYMENT": f"a rollback keeps the same {limit} memory limit (no release changed it); {no_leak}",
+    }[original]
+    prefix = f"Corrected by AutoFixOps code (the model recommended {original}): "
+    if oom:
+        rule = "FLAG_WITHOUT_LEAK_BUT_OOMKILLED" if original == "DISABLE_FEATURE_FLAG" else f"{original}_BUT_OOMKILLED"
+        new = {"type": "INCREASE_MEMORY_LIMIT", "target": str(k8s.get("deployment") or action.get("target") or ""),
+               "rationale": (f"{prefix}{why_not}. Kubernetes reports the container OOMKilled with {restarts} restarts "
+                             f"at its {limit} memory limit, which calls for a larger memory limit.")}
+    elif original == "DISABLE_FEATURE_FLAG":
+        rule = "FLAG_WITHOUT_LEAK"
+        new = {"type": "ESCALATE", "target": str(action.get("target") or ""),
+               "rationale": (f"{prefix}{why_not}, and Kubernetes does not report repeated OOMKilled terminations; "
+                             f"a human must decide.")}
+    else:
+        return None    # no OOM evidence: RESTART_POD / ROLLBACK_DEPLOYMENT stay as the model recommended
+    data["proposed_action"] = new
+    return {"applied": True, "by": "code", "rule": rule, "from": dict(action), "to": dict(new),
+            "reason": new["rationale"],
+            "evidence": {"memory_growth_mib_per_min": growth if _real(growth) else None,
+                         "leak_threshold_mib_per_min": LEAK_GROWTH_MIB_PER_MIN,
+                         "last_termination_reason": reason, "restart_count": restarts,
+                         "oom_min_restarts": OOM_MIN_RESTARTS, "live_memory_limit": limit}}
+
+
+def _cpu_starved_correction(data: Dict[str, Any], incident_context: Dict[str, Any],
+                            k8s: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """TARGET_APP_DOWN -> HIGH_CPU when the target is not down but CPU-starved: Kubernetes reports its
+    pods running, none ready, readiness probe failures, no restarts and no termination (the proposer's
+    own _cpu_starved_evidence), AND the measured CPU peak is at least CPU_STARVED_SHARE of the live
+    CPU limit (the rule engine's threshold). Anything less is left as the model gave it."""
+    from .baseline import CPU_STARVED_SHARE
+    from .patch_generator import parse_cpu
+    from .patch_proposer import _cpu_starved_evidence   # lazy: patch_proposer imports this module
+
+    starved = _cpu_starved_evidence({"kubernetes": {"available": True, "summary": k8s}})
+    peak = ((((incident_context.get("telemetry") or {}).get("summary")) or {}).get("cpu_peak"))
+    try:
+        limit_cores = parse_cpu(str(k8s.get("live_cpu_limit"))) / 1000.0
+    except (TypeError, ValueError):
+        limit_cores = None
+    if not starved or not _real(peak) or not limit_cores or peak < CPU_STARVED_SHARE * limit_cores:
+        return None
+    data["incident_type"] = "HIGH_CPU"
+    return {"applied": True, "by": "code", "rule": "TARGET_DOWN_BUT_CPU_STARVED",
+            "from": "TARGET_APP_DOWN", "to": "HIGH_CPU",
+            "reason": (f"Corrected by AutoFixOps code (the model classified TARGET_APP_DOWN): Kubernetes reports "
+                       f"{starved['pods']} pod(s) running but not ready with {starved['readiness_failures']} "
+                       f"readiness probe failure(s), no restarts and no termination, and CPU was measured at "
+                       f"{peak / limit_cores:.0%} of its {k8s.get('live_cpu_limit')} limit: the process is alive "
+                       f"and out of service because it is CPU-starved, not down."),
+            "evidence": {"pods": starved["pods"], "ready_pods": k8s.get("ready_pods"),
+                         "readiness_failures": starved["readiness_failures"],
+                         "liveness_failures": k8s.get("liveness_failures"), "restart_count": k8s.get("restart_count"),
+                         "last_termination_reason": k8s.get("last_termination_reason"),
+                         "cpu_peak_cores": peak, "live_cpu_limit": k8s.get("live_cpu_limit"),
+                         "cpu_starved_share": CPU_STARVED_SHARE}}
+
+
+def correct_incident_type(data: Dict[str, Any], incident_context: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Deterministic, evidence-based check of the model's classification (code-collected evidence only).
+
+    A target that is down because its container keeps being OOM-killed at start-up is a crash loop.
+    TARGET_APP_DOWN is changed to CRASH_LOOP only when Kubernetes explicitly reports the container
+    waiting in CrashLoopBackOff AND its last termination as OOMKilled with at least the proposer's
+    OOM_MIN_RESTARTS restarts (the same evidence the proposer re-checks). A target that is running but
+    CPU-starved and out of service is HIGH_CPU (_cpu_starved_correction). Every other classification,
+    and TARGET_APP_DOWN without that evidence, is left as the model gave it. Updates
+    `data["incident_type"]` in place and returns the correction record (the model's original
+    classification, the evidence and the reason), or None.
+    """
+    if data.get("incident_type") != "TARGET_APP_DOWN":
+        return None
+    from .patch_proposer import OOM_MIN_RESTARTS   # lazy: patch_proposer imports this module
+
+    k8s = ((incident_context.get("kubernetes") or {}).get("summary")) or {}
+    waiting, reason, restarts = k8s.get("waiting_reason"), k8s.get("last_termination_reason"), k8s.get("restart_count")
+    restarts_ok = isinstance(restarts, int) and not isinstance(restarts, bool) and restarts >= OOM_MIN_RESTARTS
+    if waiting != "CrashLoopBackOff" or reason != "OOMKilled" or not restarts_ok:
+        return _cpu_starved_correction(data, incident_context, k8s)
+    data["incident_type"] = "CRASH_LOOP"
+    return {"applied": True, "by": "code", "rule": "TARGET_DOWN_BUT_OOMKILLED_CRASH_LOOP",
+            "from": "TARGET_APP_DOWN", "to": "CRASH_LOOP",
+            "reason": (f"Corrected by AutoFixOps code (the model classified TARGET_APP_DOWN): Kubernetes reports the "
+                       f"container waiting in CrashLoopBackOff and OOMKilled with {restarts} restarts at its "
+                       f"{k8s.get('live_memory_limit')} memory limit, so the target is down because it crash-loops."),
+            "evidence": {"waiting_reason": waiting, "last_termination_reason": reason,
+                         "last_exit_code": k8s.get("last_exit_code"), "restart_count": restarts,
+                         "oom_min_restarts": OOM_MIN_RESTARTS, "live_memory_limit": k8s.get("live_memory_limit")}}
+
+
 def build_analysis_context(
     incident_id: str,
     alert_name: str,
@@ -181,6 +318,12 @@ def build_analysis_context(
         ),
     }
     kubernetes = k8s_prompt_view((context_doc or {}).get("kubernetes"))
+    if kubernetes and not memory_growing(context):
+        # Feature flags matter only for a measured leak (prompt rule 7; the proposer refuses a flag
+        # change without one). Shown without that evidence, a small model turns a flag off for an
+        # unrelated failure (e.g. a start-up OOM crash loop), so they are left out of its view.
+        summary_view = {k: v for k, v in (kubernetes.get("summary") or {}).items() if k != "feature_flags"}
+        kubernetes = {**kubernetes, "summary": summary_view}
     if kubernetes:
         context["kubernetes"] = kubernetes
     if payload.get("chaos"):
@@ -583,6 +726,18 @@ Known Failed Approaches (DO NOT recommend these actions for similar incidents):
 
         data = report.model_dump()
         data["retrieved_runbook_evidence"] = citations
+        reclassified = correct_incident_type(data, incident_context)
+        if reclassified:
+            logger.warning(
+                f"[TRACE:{incident_context.get('incident_id')}] [AI ANALYST] Classification corrected by code "
+                f"({reclassified['rule']}): {reclassified['from']} -> {reclassified['to']}"
+            )
+        correction = correct_proposed_action(data, incident_context)
+        if correction:
+            logger.warning(
+                f"[TRACE:{incident_context.get('incident_id')}] [AI ANALYST] Action corrected by code "
+                f"({correction['rule']}): {correction['from'].get('type')} -> {correction['to']['type']}"
+            )
         return {
             "report_version": AI_REPORT_VERSION,
             "generated_at": datetime.datetime.utcnow().isoformat(),
@@ -597,9 +752,12 @@ Known Failed Approaches (DO NOT recommend these actions for similar incidents):
                 "root_cause_analysis": "llm_inference",
                 "reasoning": "llm_inference",
                 "recommended_remediation": "llm_inference",
-                "proposed_action": "llm_recommendation",
+                "proposed_action": "code_correction_of_llm_recommendation" if correction else "llm_recommendation",
+                "incident_type": "code_correction_of_llm_classification" if reclassified else "llm_inference",
             },
             **data,
+            "classification_correction": reclassified,
+            "action_correction": correction,
             "rag": {
                 **rag_meta,
                 "retrieved": [

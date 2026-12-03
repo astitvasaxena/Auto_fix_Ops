@@ -18,6 +18,7 @@ from typing import Dict, Any, Optional
 from github import Github, GithubException
 
 from .patch_generator import PatchGenerator
+from .github_gateway import configured_base_branch
 from api.database import SessionLocal
 from api.models import RemediationAudit, ExecutionStatus
 
@@ -161,7 +162,7 @@ class RemediationEngine:
         """Creates a real GitHub PR with the patched manifest."""
         repo = self.github.get_repo(self.github_repo)
         branch_name = f"autofixops/incident-{incident_id[:8]}"
-        default_branch = repo.default_branch
+        default_branch = configured_base_branch() or repo.default_branch   # REMEDIATION_BASE_BRANCH
 
         # Get current manifest content
         try:
@@ -254,7 +255,7 @@ class RemediationEngine:
 
         repo = self.github.get_repo(self.github_repo)
         branch_name = f"autofixops/rollback-{incident_id[:8]}"
-        default_branch = repo.default_branch
+        default_branch = configured_base_branch() or repo.default_branch   # REMEDIATION_BASE_BRANCH
 
         try:
             file_content = repo.get_contents(self.manifest_path, ref=default_branch)

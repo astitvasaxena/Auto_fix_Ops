@@ -790,6 +790,25 @@ def _route_patch_proposal(incident_id: str):
         logger.warning(f"[TRACE:{incident_id}] [PATCH ROUTING] skipped: {exc.__class__.__name__}")
 
 
+def _proposal_base_reader(incident_id: str):
+    """The PR base the proposal is validated against: with GitHub configured, the manifest on the branch
+    Stage 3 opens the PR against (REMEDIATION_BASE_BRANCH or the default branch), so an earlier merged
+    remediation is part of the base. Without GitHub no PR is opened and the working tree is used."""
+    from engine.github_gateway import gateway_from_config, pr_base_reader
+
+    try:
+        gateway, info = gateway_from_config()
+    except Exception as exc:  # noqa: BLE001 - credentials unreadable: Stage 3 reports it as well
+        logger.warning(f"[TRACE:{incident_id}] [PATCH PROPOSAL] GitHub credentials unreadable "
+                       f"({exc.__class__.__name__}); validating against the working tree")
+        return None
+    if gateway is None:
+        logger.info(f"[TRACE:{incident_id}] [PATCH PROPOSAL] GitHub not configured; base is the working tree")
+        return None
+    logger.info(f"[TRACE:{incident_id}] [PATCH PROPOSAL] base is the PR base branch of {info.get('repo')}")
+    return pr_base_reader(gateway)
+
+
 @celery_app.task(bind=True, max_retries=0, time_limit=600, soft_time_limit=540)
 def generate_patch_proposal(self, incident_id: str, decision_id: str, claim: str = None):
     """Runs the patch proposer for an authorised routing decision. Never applies anything:
@@ -797,7 +816,8 @@ def generate_patch_proposal(self, incident_id: str, decision_id: str, claim: str
     from engine.patch_routing import run_generation
 
     logger.info(f"[TRACE:{incident_id}] === [STAGE 2: PATCH PROPOSAL] START (decision {decision_id}) ===")
-    result = run_generation(SessionLocal, incident_id, decision_id, claim, _REPO_ROOT)
+    result = run_generation(SessionLocal, incident_id, decision_id, claim, _REPO_ROOT,
+                            base_reader=_proposal_base_reader(incident_id))
     emit_sync("incident.patch_proposal", {"status": result.get("status"), "reason_code": result.get("reason_code"),
                                           "proposal_id": result.get("proposal_id")}, incident_id)
     logger.info(f"[TRACE:{incident_id}] === [STAGE 2: PATCH PROPOSAL] DONE → {result.get('status')}"
@@ -827,3 +847,89 @@ def advance_remediation(self, run_id: str):
         emit_sync("incident.remediation", {"stage": result.get("stage"), "blocked_code": result.get("blocked_code")},
                   incident_id)
     return {"stage": result.get("stage"), "blocked_code": result.get("blocked_code")}
+
+
+# ════════════════════════════════════════════════════════════
+# Demo housekeeping: restore the target's baseline after a quiet period
+# ════════════════════════════════════════════════════════════
+
+BASELINE_TICK_S = 600      # below the broker visibility timeout (1800 s), so a countdown is never redelivered
+_BASELINE_LOCK = "autofixops:demo_baseline:tick"
+
+
+def _baseline_tick_claimed() -> bool:
+    """One chain of checks only: a second chain (e.g. started by a worker restart while an earlier
+    check is still queued) finds the claim taken and ends. If Redis cannot say, the check runs."""
+    try:
+        import redis
+        return bool(redis.Redis.from_url(celery_app.conf.broker_url).set(_BASELINE_LOCK, "1", nx=True,
+                                                                         ex=BASELINE_TICK_S - 60))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"[DEMO BASELINE] claim not checked ({exc.__class__.__name__})")
+        return True
+
+
+@celery_app.task(bind=True, max_retries=0, time_limit=600, soft_time_limit=540)
+def restore_demo_baseline(self):
+    """Every 10 minutes: when DEMO_BASELINE_RESET=true and nothing has happened for
+    DEMO_BASELINE_RESET_HOURS, put the demo target's limits back (engine/demo_baseline.py)."""
+    from engine import demo_baseline
+    from engine.github_gateway import gateway_from_config
+
+    if not demo_baseline.enabled(os.environ):
+        return {"status": "SKIPPED", "code": "DISABLED"}       # the chain ends; a worker restart starts it again
+    if not _baseline_tick_claimed():
+        return {"status": "SKIPPED", "code": "DUPLICATE_CHAIN"}
+    try:
+        result = demo_baseline.tick(SessionLocal, gateway_from_config)
+    except Exception as exc:  # noqa: BLE001 - an unexpected failure must not end the chain
+        result = {"status": "SKIPPED", "code": "ERROR", "detail": exc.__class__.__name__}
+    finally:
+        restore_demo_baseline.apply_async(countdown=BASELINE_TICK_S)
+    if result["status"] == "RESTORED":
+        logger.warning(f"[DEMO BASELINE] restored: github={result['github']} cluster={result['cluster']}")
+        emit_sync("system.baseline_restored", {"baseline": result["baseline"], "github": result["github"],
+                                               "cluster": result["cluster"]})
+    else:
+        logger.info(f"[DEMO BASELINE] {result['status']} {result.get('code') or ''} {result.get('detail') or ''}")
+    return result
+
+
+from celery.signals import worker_ready  # noqa: E402
+
+
+@worker_ready.connect
+def _start_demo_baseline_checks(**_):
+    from engine import demo_baseline
+
+    if demo_baseline.enabled(os.environ):
+        restore_demo_baseline.apply_async(countdown=60)
+
+
+def open_run_ids(session_factory) -> list:
+    """Remediation runs whose next step is scheduled by the workflow itself (PR polling, rollout,
+    verification). READY_TO_DEPLOY is left out: it waits for a person unless a step was scheduled."""
+    from api.models import RemediationRun
+    from engine import remediation_workflow as wf
+
+    db = session_factory()
+    try:
+        rows = db.query(RemediationRun.id).filter(
+            RemediationRun.stage.in_([wf.APPROVED, wf.PR_OPEN, wf.DEPLOYING, wf.VERIFYING])).all()
+        return [str(r[0]) for r in rows]
+    finally:
+        db.close()
+
+
+@worker_ready.connect
+def _resume_open_remediation_runs(**_):
+    """A worker that is stopped keeps its scheduled (countdown) steps unacknowledged, and Redis hands
+    them back only after the visibility timeout (30 minutes): a restart stalled every open run for
+    that long (2 Dec 2026, run 5b178a66). Each step re-checks its preconditions and claims the run,
+    so scheduling one more step per open run at start-up is harmless."""
+    try:
+        for run_id in open_run_ids(SessionLocal):
+            logger.info(f"[REMEDIATION] resuming open run {run_id} after worker start")
+            _schedule_remediation(run_id, 5)
+    except Exception as exc:  # noqa: BLE001 - never stop the worker from starting
+        logger.warning(f"[REMEDIATION] open runs not resumed ({exc.__class__.__name__})")

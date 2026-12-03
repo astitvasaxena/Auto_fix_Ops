@@ -1295,6 +1295,14 @@ def test_target_prompt_and_menu_hardening():
     assert pp.candidate_values(mem, "1Gi", None, 2.0, None) == ["2Gi"]
     assert pp.candidate_values(mem, "2Gi", None, 2.0, None) == ["3Gi", "4Gi"]
     assert pp.candidate_values(mem, "3Gi", None, 2.0, None) == ["4Gi"]
+    # A limit below 1Gi whose menu passes 1Gi keeps exact Mi values (never floored to 1Gi), and the
+    # largest one leaves a start-up cache the size of the old limit under 80% of the new limit.
+    assert pp.candidate_values(mem, "800Mi", "64Mi", 2.0, "1600Mi") == ["1000Mi", "1200Mi", "1600Mi"]
+    assert pp.candidate_values(mem, "512Mi", None, 2.0, None) == ["640Mi", "768Mi", "1Gi"]
+    assert (800 + 46) / 1600 < pp.VERIFY_HEADROOM < (800 + 46) / 1024
+    from engine.patch_generator import format_memory, parse_memory
+    assert [format_memory(parse_memory(v)) for v in ("1600Mi", "1Gi", "2048Mi", "1536Mi", "400Mi")] ==         ["1600Mi", "1Gi", "2Gi", "1536Mi", "400Mi"]
+    assert format_memory(parse_memory("800Mi") * 2) == "1600Mi"
     assert pp.candidate_values(mem, "100Mi", None, 2.0, "1e999Mi") == ["125Mi", "150Mi", "200Mi"]
     big = _report()
     big["incident_context"]["telemetry"]["summary"]["memory_peak"] = 2900.0 * MIB
@@ -1805,6 +1813,62 @@ def test_no_remediation_side_effects_and_import_containment():
     assert db.query(RemediationAudit).count() == 0
     db.close()
     print("✅ PASS: no remediation/policy/GitHub calls; new modules import no subprocess/workers/GitHub/remediation")
+
+
+def test_rejected_answer_gets_one_corrective_retry():
+    """A wording/format rejection is retried once with a correction; the retry faces every check again."""
+    class Seq:
+        def __init__(self, *responses):
+            self.responses, self.prompts = list(responses), []
+            self.runnable = RunnableLambda(self._call)
+
+        def _call(self, prompt):
+            self.prompts.append(str(prompt))
+            return self.responses[min(len(self.prompts), len(self.responses)) - 1]
+
+    bad = _decision(rationale="Usage grew 37 percent overnight; 150Mi fits.")
+
+    # 1. Bad, then good: VALIDATED on the second answer; the rejected text is not kept.
+    SF = _factory()
+    incident_id = _add_incident(SF)
+    llm = Seq(bad, _decision())
+    with temp_repo() as root:
+        result = pp.run_for_incident(SF, incident_id, root, llm=llm.runnable, env={}, settings=FAST)
+    assert result["status"] == pp.VALIDATED, result
+    record = result["record"]
+    assert record["llm_calls"] == 2 and len(llm.prompts) == 2
+    assert "CORRECTION" not in llm.prompts[0] and "CORRECTION" in llm.prompts[1] and "UNGROUNDED_CLAIM" in llm.prompts[1]
+    info = record["model_info"]
+    assert info["llm_attempts"] == 2 and info["rejected_attempts"][0]["code"] == "UNGROUNDED_CLAIM"
+    assert "raw_output_excerpt" not in info and "37 percent" not in json.dumps(record, default=str)
+
+    # 2. Bad twice: still REJECTED with the same code; never more than the configured attempts.
+    SF = _factory()
+    incident_id = _add_incident(SF)
+    llm = Seq(bad, bad, _decision())
+    with temp_repo() as root:
+        result = pp.run_for_incident(SF, incident_id, root, llm=llm.runnable, env={}, settings=FAST)
+    _expect(result, SF, pp.REJECTED, "UNGROUNDED_CLAIM")
+    assert len(llm.prompts) == 2
+
+    # 3. A decline, or an incident-level stop, is final: no second call.
+    SF = _factory()
+    incident_id = _add_incident(SF)
+    llm = Seq(_decision(decision="DECLINE", new_value="NONE", decline_reason="LEAK_SUSPECTED"), _decision())
+    with temp_repo() as root:
+        result = pp.run_for_incident(SF, incident_id, root, llm=llm.runnable, env={}, settings=FAST)
+    _expect(result, SF, pp.NOT_GENERATED, "MODEL_DECLINED")
+    assert len(llm.prompts) == 1
+
+    # 4. PATCH_LLM_ATTEMPTS=1 restores the single call; values outside 1-3 are refused.
+    assert pp.settings_from_env({"PATCH_LLM_ATTEMPTS": "1"}).llm_attempts == 1
+    for value in ("0", "4"):
+        try:
+            pp.settings_from_env({"PATCH_LLM_ATTEMPTS": value})
+            raise AssertionError("out-of-range attempts accepted")
+        except ValueError:
+            pass
+    print("PASS: a rejected answer gets one corrective retry; declines and incident-level stops are final")
 
 
 if __name__ == "__main__":

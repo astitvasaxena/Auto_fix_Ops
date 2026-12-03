@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
 import {
-  autoStartKey, canRetry, canShowDiff, canStartManually, diffLines, evidenceView, formatConfidence, isInProgress,
+  actionCorrection, classificationCorrection, autoStartKey, canRetry, canShowDiff, canStartManually, diffLines, evidenceView, formatConfidence, isInProgress,
   needsApproval, reasonText, shouldAutoStart,
 } from '../lib/remediation.mjs';
 
@@ -141,4 +141,38 @@ test('no UI action can apply or deploy a patch', () => {
   assert.match(stage2, /patch-proposals/);
   assert.doesNotMatch(stage2, /apply|deploy|confidence|route/i, 'Stage 2 calls: code only, comments stripped');
   assert.match(read('app/incidents/[id]/page.js'), /<AIRemediationPanel /);
+});
+
+test('a code correction of the recommended action is always shown', () => {
+  assert.equal(actionCorrection(null), null);
+  assert.equal(actionCorrection({ proposed_action: { type: 'INCREASE_MEMORY_LIMIT' } }), null);
+  assert.equal(actionCorrection({ action_correction: null }), null);
+  assert.equal(actionCorrection({ action_correction: { applied: true, from: {}, to: { type: 'ESCALATE' } } }), null);
+  const c = actionCorrection({ action_correction: {
+    applied: true, by: 'code', rule: 'FLAG_WITHOUT_LEAK_BUT_OOMKILLED',
+    from: { type: 'DISABLE_FEATURE_FLAG' }, to: { type: 'INCREASE_MEMORY_LIMIT' } } });
+  assert.deepEqual([c.from, c.to], ['DISABLE_FEATURE_FLAG', 'INCREASE_MEMORY_LIMIT']);
+  assert.match(c.text, /Corrected by AutoFixOps code.*DISABLE_FEATURE_FLAG.*INCREASE_MEMORY_LIMIT/);
+  for (const original of ['RESTART_POD', 'ROLLBACK_DEPLOYMENT']) {
+    const r = actionCorrection({ action_correction: {
+      applied: true, by: 'code', rule: `${original}_BUT_OOMKILLED`, reason: 'OOMKilled x3 at 200Mi',
+      from: { type: original }, to: { type: 'INCREASE_MEMORY_LIMIT' } } });
+    assert.deepEqual([r.from, r.to], [original, 'INCREASE_MEMORY_LIMIT']);
+    assert.match(r.text, new RegExp(`model recommended ${original}.*INCREASE_MEMORY_LIMIT`));
+  }
+  for (const file of ['app/incidents/[id]/page.js', 'components/AIRemediationPanel.js']) {
+    assert.match(read(file), /actionCorrection\(report\)/, `${file} renders the correction`);
+  }
+});
+
+test('a code correction of the classification is shown with the original and the evidence', () => {
+  assert.equal(classificationCorrection(null), null);
+  assert.equal(classificationCorrection({ incident_type: 'CRASH_LOOP', classification_correction: null }), null);
+  assert.equal(classificationCorrection({ classification_correction: { applied: true, from: 'TARGET_APP_DOWN' } }), null);
+  const c = classificationCorrection({ incident_type: 'CRASH_LOOP', classification_correction: {
+    applied: true, by: 'code', rule: 'TARGET_DOWN_BUT_OOMKILLED_CRASH_LOOP', from: 'TARGET_APP_DOWN', to: 'CRASH_LOOP',
+    evidence: { waiting_reason: 'CrashLoopBackOff', last_termination_reason: 'OOMKilled', restart_count: 3 } } });
+  assert.deepEqual([c.from, c.to], ['TARGET_APP_DOWN', 'CRASH_LOOP']);
+  assert.match(c.text, /model classified TARGET_APP_DOWN.*CrashLoopBackOff, OOMKilled with 3 restarts.*CRASH_LOOP/);
+  assert.match(read('app/incidents/[id]/page.js'), /classificationCorrection\(report\)/);
 });

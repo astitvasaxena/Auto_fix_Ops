@@ -88,8 +88,8 @@ from engine.patch_diff import (
 )
 from engine.patch_generator import HARD_CAPS, PatchGenerator, format_cpu, format_memory, parse_cpu, parse_memory
 from engine.patch_safety import (
-    FEATURE_FLAG, FLAG_ACTION, TARGET_MANIFEST, PatchSafetyError, allowlisted_field, git_blob_sha,
-    read_allowlisted_file, rehash, validate_repo_relative_path,
+    FEATURE_FLAG, FLAG_ACTION, TARGET_MANIFEST, PatchSafetyError, SafeRead, allowlisted_field, git_blob_sha,
+    read_allowlisted_file, rehash, safe_read_bytes, validate_repo_relative_path,
 )
 from engine.policy import CONFIDENCE_FLOOR, RESTRICTED_NAMESPACES
 from engine.routing_policy import (
@@ -211,6 +211,7 @@ class Settings:
     max_factor: float = POLICY_MAX_FACTOR
     validation_timeout_s: float = MAX_VALIDATION_TIMEOUT_S
     guard_margin_s: float = MAX_GUARD_MARGIN_S   # wall-clock guard = HTTP timeout + margin
+    llm_attempts: int = 2                        # 1 = no corrective retry (see RETRYABLE_REJECTIONS)
 
     def __post_init__(self):
         for name in ("llm_timeout_s", "min_confidence", "min_utilisation", "max_factor",
@@ -220,7 +221,10 @@ class Settings:
                 raise ValueError(f"{name} must be a finite positive number, got {value!r}")
         if not isinstance(self.llm_max_tokens, int) or isinstance(self.llm_max_tokens, bool):
             raise ValueError(f"llm_max_tokens must be an integer, got {self.llm_max_tokens!r}")
+        if not isinstance(self.llm_attempts, int) or isinstance(self.llm_attempts, bool):
+            raise ValueError(f"llm_attempts must be an integer, got {self.llm_attempts!r}")
         limits = (
+            ("llm_attempts", 1 <= self.llm_attempts <= 3, "between 1 and 3"),
             ("llm_timeout_s", self.llm_timeout_s <= MAX_LLM_TIMEOUT_S, f"at most {MAX_LLM_TIMEOUT_S:g}"),
             ("llm_max_tokens", 1 <= self.llm_max_tokens <= MAX_LLM_TOKENS, f"between 1 and {MAX_LLM_TOKENS}"),
             ("validation_timeout_s", self.validation_timeout_s <= MAX_VALIDATION_TIMEOUT_S,
@@ -246,6 +250,7 @@ class Settings:
 _ENV_SETTINGS = (
     ("PATCH_LLM_TIMEOUT_SECONDS", "llm_timeout_s", float),
     ("PATCH_LLM_MAX_TOKENS", "llm_max_tokens", int),
+    ("PATCH_LLM_ATTEMPTS", "llm_attempts", int),
     ("PATCH_PROPOSAL_MIN_CONFIDENCE", "min_confidence", float),
     ("PATCH_PROPOSAL_MIN_UTILISATION", "min_utilisation", float),
     ("PATCH_PROPOSAL_MAX_FACTOR", "max_factor", float),
@@ -284,6 +289,19 @@ class ProposalStop(Exception):
 
 class _GuardTimeout(Exception):
     pass
+
+
+# Rejections of the model's ANSWER (its form or wording), not of the incident or the evidence. A small
+# local model sometimes cites a number that is not in FACTS, or breaks the output schema. For these the
+# proposer asks once more, telling the model what was wrong; the second answer passes every check the
+# first one faced, and the rejected answer is never shown or used. Everything else is final.
+RETRYABLE_REJECTIONS = frozenset({"UNGROUNDED_CLAIM", "LLM_MALFORMED_OUTPUT", "LLM_INVALID_CHOICE"})
+
+
+def _correction_note(code: str, detail: str) -> str:
+    return ("\n\nCORRECTION: your previous answer was rejected (" + code + ": " + _one_line(detail, 200) + "). "
+            "Answer again in the same JSON format. In the rationale use only numbers that appear in FACTS or "
+            "MENU, copy them exactly, and do not describe past outcomes.")
 
 
 def _sanitize(text, limit: int) -> str:
@@ -491,7 +509,9 @@ def _report_gates(snap: dict, settings: Settings, system_mode: str, approval=Non
     # A target that is down is a CPU problem only with Kubernetes evidence that it is running but
     # not ready, never killed (and CPU measured near the limit, checked against the manifest below).
     starved = _cpu_starved_evidence(raw_context) if action == "INCREASE_CPU_LIMIT" else None
-    cpu_down = parsed.incident_type == "TARGET_APP_DOWN" and starved is not None
+    # Out of service while running, whether reported as TARGET_APP_DOWN or (after the code correction
+    # TARGET_DOWN_BUT_CPU_STARVED) as HIGH_CPU: the same stricter checks apply to both.
+    cpu_down = parsed.incident_type in ("TARGET_APP_DOWN", "HIGH_CPU") and starved is not None
     type_ok = (parsed.incident_type == spec["incident_type"] or crash_loop_memory or cpu_down
                or (flag_action and parsed.incident_type in FLAG_INCIDENT_TYPES))
     if not type_ok or rule_class == spec["conflicting_rule"]:
@@ -664,8 +684,11 @@ def candidate_values(spec: dict, current: str, request: Optional[str], effective
     upper = int(cur * effective_factor)   # the same cap PatchGenerator applies
     raw = [cur * m for m in CANDIDATE_MULTIPLIERS if m <= effective_factor + 1e-9]
     if spec["resource"] == "memory":
-        # format_memory() writes whole Gi at or above 1Gi, so round down to a value it can express.
-        values = [int(v // unit) * unit for v in raw for unit in [_MIB * 1024 if v >= _MIB * 1024 else _MIB]]
+        # A limit already given in Gi keeps whole-Gi menu values. A limit below 1Gi keeps Mi values even
+        # when they pass 1Gi (800Mi -> 1000Mi, 1200Mi, 1600Mi): rounding those down to 1Gi offered a
+        # value too small to leave the headroom that recovery verification needs.
+        unit = _MIB * 1024 if cur >= _MIB * 1024 else _MIB
+        values = [int(v // unit) * unit for v in raw]
     else:
         values = [int(v) for v in raw]
     if rule_value:
@@ -835,12 +858,16 @@ def _source_report(report: dict) -> dict:
 
 def propose(snap: dict, cfg: dict, system_mode: str, repo_root, *, llm=None, settings: Settings = None,
             env=None, preset_stop: Optional[ProposalStop] = None, monotonic=time.monotonic,
-            mode_check: Optional[Callable[[], str]] = None, approval=None) -> dict:
+            mode_check: Optional[Callable[[], str]] = None, approval=None,
+            base_reader: Optional[Callable[[str], tuple]] = None) -> dict:
     """Runs gates, the constrained LLM choice and validation. Never touches the database.
 
     mode_check, if given, re-reads the kill switch immediately before the LLM call.
     approval is the stored routing row for this report (read by the caller from the
     database, never from a client), a ProposalStop if it could not be read, or None.
+    base_reader, if given (engine.github_gateway.pr_base_reader), supplies the manifest from the PR
+    base branch instead of the working tree, so the validated diff is the one Stage 3 can commit.
+    It is never replaced by the working tree when it fails.
     """
     env = os.environ if env is None else env
     rec = _empty_record(snap)
@@ -865,7 +892,7 @@ def propose(snap: dict, cfg: dict, system_mode: str, repo_root, *, llm=None, set
         if conflict:
             raise ProposalStop(NOT_GENERATED, "CONFIG_INVALID", conflict)
         _run(snap, cfg, system_mode, Path(repo_root), llm, settings, env, rec, steps, monotonic, mode_check,
-             approval)
+             approval, base_reader)
     except ProposalStop as stop:
         rec.update(status=stop.status, reason_code=stop.code, reason_detail=_one_line(stop.detail, 1000))
     except Exception as exc:  # noqa: BLE001 - never a partial success
@@ -908,8 +935,22 @@ def _gate(steps: _Steps, check: str, fn, status_on_fail=NOT_GENERATED):
     return result
 
 
+def _read_pr_base(base_reader, rel: str) -> SafeRead:
+    """The manifest at the PR base branch, with the same content checks as a working-tree read."""
+    try:
+        raw, origin = base_reader(rel)
+    except (PatchSafetyError, PatchDiffError):
+        raise
+    except Exception as exc:  # noqa: BLE001 - GitHubError, network: never fall back to the working tree
+        code, detail = getattr(exc, "code", None), getattr(exc, "detail", None)
+        raise ProposalStop(FAILED, "BASE_UNAVAILABLE", _one_line(
+            f"the manifest could not be read from the PR base branch ({code or type(exc).__name__}: "
+            f"{detail or exc}); nothing was generated against another base", 300))
+    return safe_read_bytes(rel, raw, origin=tuple(origin))
+
+
 def _run(snap, cfg, system_mode, repo_root: Path, llm, settings: Settings, env, rec, steps, monotonic,
-         mode_check=None, approval=None):
+         mode_check=None, approval=None, base_reader=None):
     g = _report_gates(snap, settings, system_mode, approval)
     spec, action, report = g["spec"], g["action"], g["report"]
     rec["source_report"]["routing"] = g["routing"]
@@ -924,7 +965,10 @@ def _run(snap, cfg, system_mode, repo_root: Path, llm, settings: Settings, env, 
     rel = _gate(steps, "path_syntax", lambda: validate_repo_relative_path(_rel_target(cfg, env)))
     rec["target_file"] = rel
     file_spec, field_path = _gate(steps, "path_allowlist", lambda: allowlisted_field(rel, action))
-    read = _gate(steps, "path_containment", lambda: read_allowlisted_file(repo_root, rel))
+    if base_reader is None:
+        read = _gate(steps, "path_containment", lambda: read_allowlisted_file(repo_root, rel))
+    else:
+        read = _gate(steps, "path_containment", lambda: _read_pr_base(base_reader, rel))
     rec["base"] = read.base_record()
 
     def manifest_shape():
@@ -1230,14 +1274,7 @@ def _run(snap, cfg, system_mode, repo_root: Path, llm, settings: Settings, env, 
             raise ProposalStop(FAILED, "CONFIG_UNAVAILABLE", f"kill switch re-read failed: {_error_summary(exc)}")
         if mode_now == "DISABLED":
             raise ProposalStop(NOT_GENERATED, "SYSTEM_DISABLED", "kill switch was set to DISABLED before the LLM call")
-    try:
-        rec["llm_calls"] += 1
-        out = invoke_with_guard(client, prompt, settings.guard_s)
-    except Exception as exc:  # noqa: BLE001 - classified below
-        llm_failed(exc, classify_llm_error(exc))
-    info["latency_ms"] = int((time.monotonic() - t0) * 1000)
-
-    raw = out.content if hasattr(out, "content") else out
+    raw = None
 
     def reject(code, detail):
         text = raw if isinstance(raw, str) else repr(raw)
@@ -1247,34 +1284,61 @@ def _run(snap, cfg, system_mode, repo_root: Path, llm, settings: Settings, env, 
         steps.add("llm_decision", "FAILED", code, detail, t0)
         raise ProposalStop(REJECTED, code, detail)
 
-    if not isinstance(raw, str):
-        reject("LLM_MALFORMED_OUTPUT", "model output is not text")
-    try:
-        decision = model_cls.model_validate_json(raw.strip())
-    except ValidationError as exc:
-        errors = exc.errors()
-        types = {err.get("type") for err in errors}
-        choice_only = bool(errors) and all(err.get("type") == "literal_error" and isinstance(err.get("input"), str)
-                                           for err in errors)
-        code = "LLM_INVALID_CHOICE" if choice_only else "LLM_MALFORMED_OUTPUT"
-        reject(code, f"output failed schema validation ({', '.join(sorted(t for t in types if t))})")
-    d = decision.model_dump()
-    if d["decision"] == "PROPOSE" and (d["new_value"] == "NONE" or d["decline_reason"] != "NONE"):
-        reject("LLM_INVALID_CHOICE", "PROPOSE must name a value and no decline reason")
-    if d["decision"] == "DECLINE" and (d["new_value"] != "NONE" or d["decline_reason"] == "NONE"):
-        reject("LLM_INVALID_CHOICE", "DECLINE must name a reason and no value")
-    if any(unicodedata.category(ch) in _UNSAFE_CATEGORIES for ch in d["rationale"]):
-        reject("LLM_MALFORMED_OUTPUT", "rationale contains control or invisible formatting characters")
-    # NFKC folds compatibility forms (full-width digits, ligatures) before the best-effort filters.
-    folded = unicodedata.normalize("NFKC", d["rationale"])
-    if not folded.isascii():
-        reject("LLM_MALFORMED_OUTPUT", "rationale must be plain ASCII text")
-    for pattern in (*_HISTORICAL_CLAIM_PATTERNS, _PROPOSER_HISTORY_RE):
-        if pattern.search(folded):
-            reject("UNGROUNDED_CLAIM", "rationale claims a historical outcome")
-    ungrounded = _numbers(folded, ignore=fact_ids + [runbook["runbook_id"]]) - grounded_numbers
-    if ungrounded:
-        reject("UNGROUNDED_CLAIM", f"rationale uses numbers not in FACTS or MENU: {sorted(ungrounded)}")
+    def ask(attempt_prompt):
+        nonlocal raw
+        try:
+            rec["llm_calls"] += 1
+            out = invoke_with_guard(client, attempt_prompt, settings.guard_s)
+        except Exception as exc:  # noqa: BLE001 - classified below
+            llm_failed(exc, classify_llm_error(exc))
+        info["latency_ms"] = int((time.monotonic() - t0) * 1000)
+        raw = out.content if hasattr(out, "content") else out
+        if not isinstance(raw, str):
+            reject("LLM_MALFORMED_OUTPUT", "model output is not text")
+        try:
+            decision = model_cls.model_validate_json(raw.strip())
+        except ValidationError as exc:
+            errors = exc.errors()
+            types = {err.get("type") for err in errors}
+            choice_only = bool(errors) and all(err.get("type") == "literal_error" and isinstance(err.get("input"), str)
+                                               for err in errors)
+            code = "LLM_INVALID_CHOICE" if choice_only else "LLM_MALFORMED_OUTPUT"
+            reject(code, f"output failed schema validation ({', '.join(sorted(t for t in types if t))})")
+        d = decision.model_dump()
+        if d["decision"] == "PROPOSE" and (d["new_value"] == "NONE" or d["decline_reason"] != "NONE"):
+            reject("LLM_INVALID_CHOICE", "PROPOSE must name a value and no decline reason")
+        if d["decision"] == "DECLINE" and (d["new_value"] != "NONE" or d["decline_reason"] == "NONE"):
+            reject("LLM_INVALID_CHOICE", "DECLINE must name a reason and no value")
+        if any(unicodedata.category(ch) in _UNSAFE_CATEGORIES for ch in d["rationale"]):
+            reject("LLM_MALFORMED_OUTPUT", "rationale contains control or invisible formatting characters")
+        # NFKC folds compatibility forms (full-width digits, ligatures) before the best-effort filters.
+        folded = unicodedata.normalize("NFKC", d["rationale"])
+        if not folded.isascii():
+            reject("LLM_MALFORMED_OUTPUT", "rationale must be plain ASCII text")
+        for pattern in (*_HISTORICAL_CLAIM_PATTERNS, _PROPOSER_HISTORY_RE):
+            if pattern.search(folded):
+                reject("UNGROUNDED_CLAIM", "rationale claims a historical outcome")
+        ungrounded = _numbers(folded, ignore=fact_ids + [runbook["runbook_id"]]) - grounded_numbers
+        if ungrounded:
+            reject("UNGROUNDED_CLAIM", f"rationale uses numbers not in FACTS or MENU: {sorted(ungrounded)}")
+        return d
+
+    attempt_prompt = prompt
+    for attempt in range(1, settings.llm_attempts + 1):
+        try:
+            d = ask(attempt_prompt)
+            break
+        except ProposalStop as stop:
+            if stop.status != REJECTED or stop.code not in RETRYABLE_REJECTIONS or attempt == settings.llm_attempts:
+                raise
+            # The rejected answer is discarded; only its reason code is kept.
+            info.setdefault("rejected_attempts", []).append({"attempt": attempt, "code": stop.code,
+                                                             "detail": _one_line(stop.detail, 200)})
+            steps.items.pop()   # the failed llm_decision entry; the attempt is recorded in model_info
+            for key in ("raw_output_excerpt", "raw_output_chars", "raw_output_sha256"):
+                info.pop(key, None)
+            attempt_prompt = prompt + _correction_note(stop.code, stop.detail)
+    info["llm_attempts"] = attempt
     rec["llm_decision"] = d
     rec["decision"] = d["decision"]
     rec["rationale"] = d["rationale"]
@@ -1408,6 +1472,11 @@ def _run(snap, cfg, system_mode, repo_root: Path, llm, settings: Settings, env, 
         steps.add("eol_variant", "SKIPPED", detail="base uses LF line endings")
 
     def real_tree_untouched():
+        if base_reader is not None:   # the base came from the PR base branch: it must still be that file
+            again = _read_pr_base(base_reader, rel)
+            if again.sha256_raw != read.sha256_raw:
+                raise ProposalStop(FAILED, "BASE_CHANGED", "the manifest on the PR base branch changed during the run")
+            return
         if rehash(repo_root, rel) != (read.sha256_raw, read.mtime_ns):
             raise ProposalStop(FAILED, "BASE_CHANGED", "the real target file changed during the run")
 
@@ -1434,8 +1503,14 @@ def _run(snap, cfg, system_mode, repo_root: Path, llm, settings: Settings, env, 
         notes.append("diagnosis risk_impact.level is HIGH")
     notes.append(f"runbook guidance comes from the code knowledge base (version {RUNBOOK_VERSION}); "
                  "the diagnosis-time runbook version is not recorded")
-    notes.append(f"base is the local working tree ({read.eol}); Stage 3 must re-validate against the PR base "
-                 "using base.git_blob_sha")
+    origin = rec["base"]
+    if origin.get("source") == "pr_base":
+        notes.append(f"base is {rel} on the PR base branch {origin.get('branch')} at commit "
+                     f"{str(origin.get('commit_sha'))[:12]} ({read.eol}); Stage 3 re-checks base.git_blob_sha "
+                     "before committing")
+    else:
+        notes.append(f"base is the local working tree ({read.eol}); Stage 3 must re-validate against the PR base "
+                     "using base.git_blob_sha")
     if not ic["configured_repo"]:
         notes.append("no GitHub repo is configured; the base could not be tied to a remote")
 
@@ -1743,7 +1818,7 @@ def _system_mode(db) -> str:
 
     system = db.query(SystemConfig).filter(SystemConfig.id == "global").first()
     if system is None:
-        return "ACTIVE"
+        return "SHADOW"   # fail closed: no configuration never means ACTIVE
     return system.system_mode.value if hasattr(system.system_mode, "value") else str(system.system_mode)
 
 
@@ -1786,7 +1861,7 @@ def _read_context(session_factory, incident_uuid):
     try:
         incident = db.query(Incident).filter(Incident.id == incident_uuid).first()
         if incident is None:
-            return None, {}, "ACTIVE", None, None
+            return None, {}, "SHADOW", None, None
         snap = snapshot_incident(incident)
         try:
             mode = _system_mode(db)
@@ -1828,7 +1903,8 @@ def _result(exit_code, status, reason_code, reason_detail=None, proposal_id=None
 
 
 def run_for_incident(session_factory, incident_uuid, repo_root, *, llm=None, env=None,
-                     settings: Settings = None, monotonic=time.monotonic, now_fn: Callable = _utcnow) -> dict:
+                     settings: Settings = None, monotonic=time.monotonic, now_fn: Callable = _utcnow,
+                     base_reader: Optional[Callable[[str], tuple]] = None) -> dict:
     """Full CLI flow. Returns {exit_code, status, reason_code, reason_detail, proposal_id, persisted, record}.
 
     Every run that inserted a RUNNING row ends with a terminal row, unless the process is killed.
@@ -1862,7 +1938,8 @@ def run_for_incident(session_factory, incident_uuid, repo_root, *, llm=None, env
     try:
         rec = propose(snap, cfg, mode, repo_root, llm=llm, settings=settings, env=env,
                       preset_stop=preset or settings_error, monotonic=monotonic,
-                      mode_check=lambda: read_system_mode(session_factory), approval=approval)
+                      mode_check=lambda: read_system_mode(session_factory), approval=approval,
+                      base_reader=base_reader)
     except BaseException as exc:  # Ctrl-C or SystemExit during the run: record it, then re-raise
         mark_failed_fresh_session(session_factory, proposal_id, f"run interrupted: {type(exc).__name__}",
                                   now_fn(), reason_code="INTERRUPTED")

@@ -37,6 +37,7 @@ from sqlalchemy.exc import IntegrityError
 
 from engine import deployer as dep
 from engine import recovery_verifier as rv
+from engine.github_gateway import GitHubError, configured_base_branch, resolve_base_branch
 from engine.patch_diff import PatchDiffError, apply_unified_diff_strict, parse_unified_diff_strict
 from engine.patch_proposer import VALIDATED, get_latest_proposal, report_sha256
 from engine.patch_routing import clean_actor
@@ -67,6 +68,9 @@ HTTP_STATUS = {
     "PROPOSAL_NOT_VALIDATED": 409, "DIAGNOSIS_CHANGED": 409, "INCIDENT_NOT_DIAGNOSED": 409,
     "ALREADY_DECIDED": 409, "RUN_ACTIVE": 409, "REASON_REQUIRED": 422, "TARGET_INVALID": 409,
     "RESTRICTED_NAMESPACE": 403, "NOT_CLOSABLE": 409,
+    # deployment authorization
+    "RUN_NOT_LATEST": 409, "DEPLOY_NOT_READY": 409, "STEP_IN_PROGRESS": 409, "PROPOSAL_CHANGED": 409,
+    "NOT_DEPLOYABLE": 409, "AUTHORIZATION_MISMATCH": 409, "ALREADY_AUTHORIZED": 409,
 }
 
 
@@ -97,11 +101,21 @@ def _flag(env, name, default) -> bool:
 
 
 def _system_mode(db) -> str:
+    """The global mode as the workflow sees it. Fails closed: a missing or unreadable setting is
+    SHADOW, never ACTIVE."""
     from api.models import SystemConfig
 
-    row = db.query(SystemConfig).filter(SystemConfig.id == "global").first()
+    try:
+        row = db.query(SystemConfig).filter(SystemConfig.id == "global").first()
+    except Exception as exc:
+        logger.error(f"[REMEDIATION] system mode unreadable, assuming SHADOW: {exc.__class__.__name__}: {exc}")
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        return "SHADOW"
     mode = getattr(row, "system_mode", None)
-    return getattr(mode, "value", mode) or "ACTIVE"
+    return getattr(mode, "value", mode) or "SHADOW"
 
 
 _CHAIN = ["DIAGNOSED", "POLICY_APPROVED", "REMEDIATING", "PENDING_PR_MERGE", "VERIFIED", "RESOLVED"]
@@ -203,10 +217,12 @@ def _approvable(db, incident, proposal_uuid):
 
 
 def decide(session_factory, incident_uuid, proposal_uuid, verdict: str, actor: dict,
-           reason: Optional[str] = None, now=None) -> tuple:
+           reason: Optional[str] = None, now=None, diff_sha256: Optional[str] = None) -> tuple:
     """Records a human APPROVED/REJECTED decision on one proposal. Returns (run dict, changed).
 
     Idempotent: a second decision on the same proposal returns the first one unchanged.
+    diff_sha256, when given (the dashboard sends the hash of the diff it displayed), must be the
+    proposal's stored diff hash, so a decision is never recorded for a patch the human did not see.
     """
     from api.models import RemediationRun
 
@@ -223,17 +239,23 @@ def decide(session_factory, incident_uuid, proposal_uuid, verdict: str, actor: d
             if existing.stage == REJECTED and verdict == APPROVED or existing.stage != REJECTED and verdict == REJECTED:
                 raise WorkflowError("ALREADY_DECIDED", f"this proposal was already {existing.stage.lower()}")
             return serialise_run(existing), False
-        if verdict == APPROVED and _system_mode(db) == "DISABLED":
+        mode_now = _system_mode(db)
+        if verdict == APPROVED and mode_now == "DISABLED":
             raise WorkflowError("SYSTEM_DISABLED", "kill switch is DISABLED; approvals are refused")
         row, target = _approvable(db, incident, proposal_uuid)
+        if diff_sha256 is not None and diff_sha256 != row.diff_sha256:
+            raise WorkflowError("PROPOSAL_CHANGED", "the displayed diff is not the stored proposal's diff; "
+                                                    "reload the incident and review the current patch")
         who = clean_actor(actor)
         run = RemediationRun(
             incident_id=incident.id, proposal_id=row.id, report_sha256=row.source_report["sha256"],
             diff_sha256=row.diff_sha256, target_key=f"{target.namespace}/Deployment/{target.name}",
             stage=verdict, decided_by=who, decision_reason=reason, decided_at=now, created_at=now,
             updated_at=now, finished_at=now if verdict == REJECTED else None,
+            # system_mode: the mode this decision was made in. Only a run approved in ACTIVE may deploy
+            # automatically after its PR is merged (see automatic_deploy_allowed).
             audit_log=[_event(f"HUMAN_{verdict}", now, by=who, reason=reason, proposal_id=str(row.id),
-                              diff_sha256=row.diff_sha256)])
+                              diff_sha256=row.diff_sha256, system_mode=mode_now)])
         db.add(run)
         if verdict == APPROVED:
             _move(incident, "POLICY_APPROVED")
@@ -273,6 +295,179 @@ def close_incident(session_factory, incident_uuid, actor: dict, reason: Optional
         _note_timeline(incident, f"closed manually by {by} without automated remediation: {reason}")
         db.commit()
         return {"incident_id": str(incident.id), "status": incident.status.value}
+    finally:
+        db.close()
+
+
+# ─── Deployment authorization ───
+#
+# Nothing is ever deployed automatically. A run that reaches READY_TO_DEPLOY (PR merged with the
+# approved content, or the PR step skipped by configuration) waits until an approver authorizes
+# that exact deployment: run, merge commit, approved diff, target and change. _deploy refuses to
+# start without such an authorization, so Retry, scheduled steps and redelivered Celery tasks can
+# only ever carry out an authorization a human gave, never create one. An authorization is used up
+# by the first deployment attempt that starts (stage DEPLOYING), expires after
+# DEPLOY_AUTHORIZATION_TTL_SECONDS, and stops matching if the merge commit, the approved diff, the
+# target or the change differ from what it names. Global SHADOW prevents automatic deployment;
+# an explicitly authorized deployment may proceed in SHADOW (recorded on the deployment). The kill
+# switch (DISABLED) and DEPLOY_MODE=disabled still stop everything.
+
+DEPLOY_AUTHORIZED = "DEPLOY_AUTHORIZED"
+AUTHORIZATION_CONSUMED = "DEPLOY_AUTHORIZATION_CONSUMED"
+BINDING_FIELDS = ("run_id", "merge_commit_sha", "diff_sha256", "target", "old_value", "new_value")
+NEEDS_AUTHORIZATION = ("DEPLOY_AUTHORIZATION_REQUIRED",
+                       "nothing deploys automatically: an approver must authorize this exact run, merge commit and "
+                       "change (POST /api/v1/incidents/<incident>/remediation/deploy)")
+
+
+def automatic_deploy_allowed(run, snap, deps) -> bool:
+    """ACTIVE mode deploys a run automatically once its PR is merged, with no separate authorization:
+    the human approval and the merge of the reviewed PR are the two decisions. This holds only when
+      - the system is ACTIVE now (not SHADOW, not SHADOW_MODE=true) and AUTO_DEPLOY_IN_ACTIVE is not false,
+      - the run was APPROVED while the mode was ACTIVE (recorded on the approval), and
+      - a pull request was actually merged (never for a run whose PR step was skipped).
+    A run approved in SHADOW, or before the mode was recorded, always needs the explicit per-run
+    authorization, so switching the global mode later can never release it."""
+    if _shadow(snap, deps) or snap["system_mode"] != "ACTIVE" or not _flag(deps.env, "AUTO_DEPLOY_IN_ACTIVE", "true"):
+        return False
+    approvals = [e for e in (run.audit_log or []) if e.get("event") == "HUMAN_APPROVED"]
+    if not approvals or approvals[-1].get("system_mode") != "ACTIVE":
+        return False
+    return (run.github or {}).get("mode") != "skipped"
+
+
+def deploy_authorization_ttl_s(env) -> int:
+    try:
+        return max(60, min(3600, int(env.get("DEPLOY_AUTHORIZATION_TTL_SECONDS", 900))))
+    except (TypeError, ValueError):
+        return 900
+
+
+def deploy_binding(run, proposal) -> tuple:
+    """(binding, problem): the exact values an authorization must name for this run as it is now.
+    problem is set when the run cannot be deployed at all (PR not merged with the approved content)."""
+    target = _target(proposal)                         # raises DeployBlocked for an invalid target
+    if run.target_key != f"{target.namespace}/Deployment/{target.name}":
+        return None, "the run's target does not match its proposal"
+    github = run.github or {}
+    if github.get("mode") == "skipped":
+        merge = None
+    elif github.get("merged") and github.get("merged_content_matches") and github.get("merge_commit_sha"):
+        merge = github["merge_commit_sha"]
+    else:
+        return None, "the pull request is not merged with the approved content"
+    return {"run_id": str(run.id), "merge_commit_sha": merge, "diff_sha256": run.diff_sha256,
+            "target": run.target_key, "old_value": target.old_value, "new_value": target.new_value}, None
+
+
+def _authorizations(run) -> tuple:
+    log = run.audit_log or []
+    used = {e.get("authorization_id") for e in log if e.get("event") == AUTHORIZATION_CONSUMED}
+    return [e for e in log if e.get("event") == DEPLOY_AUTHORIZED], used
+
+
+def usable_authorization(run, proposal, now) -> tuple:
+    """(authorization event, None) when the run's latest authorization may start a deployment now,
+    else (None, (code, detail)) saying why not. Only the latest authorization counts."""
+    found, used = _authorizations(run)
+    if not found:
+        return None, NEEDS_AUTHORIZATION
+    auth = found[-1]
+    if auth.get("authorization_id") in used:
+        return None, ("DEPLOY_AUTHORIZATION_USED", "the deployment authorization was already used by a deployment "
+                                                   "attempt; a new authorization is required")
+    expires = _parse(auth.get("expires_at"))
+    if expires is None or now >= expires:
+        return None, ("DEPLOY_AUTHORIZATION_EXPIRED", f"the deployment authorization expired at {auth.get('expires_at')}; "
+                                                      "a new authorization is required")
+    try:
+        binding, problem = deploy_binding(run, proposal)
+    except dep.DeployBlocked as exc:
+        return None, ("DEPLOY_AUTHORIZATION_INVALID", f"{exc.code}: {exc.detail}")
+    if problem:
+        return None, ("DEPLOY_AUTHORIZATION_INVALID", problem)
+    changed = [k for k in BINDING_FIELDS if auth.get(k) != binding[k]]
+    if changed:
+        return None, ("DEPLOY_AUTHORIZATION_INVALID", f"the run no longer matches its authorization "
+                                                      f"({', '.join(changed)} differ); a new authorization is required")
+    return auth, None
+
+
+def authorization_state(run, now=None) -> Optional[dict]:
+    """The latest authorization as shown to clients (pending / used / expired), or None."""
+    found, used = _authorizations(run)
+    if not found:
+        return None
+    auth, now = found[-1], now or _utcnow()
+    expires = _parse(auth.get("expires_at"))
+    status = "used" if auth.get("authorization_id") in used else (
+        "expired" if expires is None or now >= expires else "pending")
+    return {"status": status, **{k: auth.get(k) for k in ("authorization_id", "at", "expires_at", "by",
+                                                           "merge_commit_sha", "target", "old_value", "new_value")}}
+
+
+def authorize_deploy(session_factory, incident_uuid, request: dict, actor: dict, reason: Optional[str] = None,
+                     now=None, env=None) -> dict:
+    """Records an approver's explicit authorization to deploy one run. request must name the run and
+    the exact merge commit, approved diff sha256, target and old/new values the run would deploy;
+    anything else is refused. Returns the run dict. Does not deploy by itself: the caller dispatches
+    the run, and _deploy re-checks the authorization before changing anything."""
+    from api.models import PatchProposal, RemediationRun
+
+    now = now or _utcnow()
+    env = os.environ if env is None else env
+    reason = (reason or "").strip()[:500] or None
+    db = session_factory()
+    try:
+        incident = _load_incident(db, incident_uuid, lock=True)
+        try:
+            run_uuid = uuid.UUID(str(request.get("run_id")))
+        except ValueError:
+            raise WorkflowError("RUN_NOT_FOUND", "remediation run not found")
+        run = db.query(RemediationRun).filter(RemediationRun.id == run_uuid).with_for_update().first()
+        if run is None or run.incident_id != incident.id:
+            raise WorkflowError("RUN_NOT_FOUND", "remediation run not found for this incident")
+        latest = _latest_run(db, incident.id)
+        if latest is None or latest.id != run.id:
+            raise WorkflowError("RUN_NOT_LATEST", "only the incident's latest run can be deployed")
+        if run.stage != READY_TO_DEPLOY:
+            raise WorkflowError("DEPLOY_NOT_READY", f"run stage is {run.stage}; only a READY_TO_DEPLOY run can be authorized")
+        if run.step_token:
+            raise WorkflowError("STEP_IN_PROGRESS", "a step of this run is running; try again shortly")
+        mode = _system_mode(db)
+        if mode == "DISABLED":
+            raise WorkflowError("SYSTEM_DISABLED", "kill switch is DISABLED; deployments are not authorized")
+        proposal = db.query(PatchProposal).filter(PatchProposal.id == run.proposal_id).first()
+        problem = _approved_proposal_problem(run, proposal)
+        if problem:
+            raise WorkflowError("PROPOSAL_CHANGED", problem)
+        try:
+            binding, problem = deploy_binding(run, proposal)
+        except dep.DeployBlocked as exc:
+            raise WorkflowError(exc.code, exc.detail)
+        if problem:
+            raise WorkflowError("NOT_DEPLOYABLE", problem)
+        sent = {k: request.get(k) for k in BINDING_FIELDS}
+        sent["run_id"] = str(run_uuid)
+        wrong = [k for k in BINDING_FIELDS if sent[k] != binding[k]]
+        if wrong:
+            raise WorkflowError("AUTHORIZATION_MISMATCH",
+                                f"the request does not match the run as it is now: {', '.join(wrong)}")
+        pending, _ = usable_authorization(run, proposal, now)
+        if pending:
+            raise WorkflowError("ALREADY_AUTHORIZED", f"authorization {pending['authorization_id']} is pending until "
+                                                      f"{pending['expires_at']}")
+        who = clean_actor(actor)
+        expires = now + datetime.timedelta(seconds=deploy_authorization_ttl_s(env))
+        event = _event(DEPLOY_AUTHORIZED, now, authorization_id=uuid.uuid4().hex, **binding,
+                       expires_at=_iso(expires), by=who, reason=reason, system_mode=mode)
+        run.audit_log = _append(run.audit_log, event)
+        run.updated_at = now
+        by = who["identity"] if who["authenticated"] else "an unauthenticated local user"
+        _note_timeline(incident, f"deployment of {binding['target']} {binding['old_value']} -> {binding['new_value']} "
+                                 f"authorized by {by}" + (f": {reason}" if reason else ""))
+        db.commit()
+        return serialise_run(run, now)
     finally:
         db.close()
 
@@ -352,7 +547,7 @@ def _finish(session_factory, run_uuid, token, outcome: Outcome, now) -> dict:
         run.audit_log = _append(run.audit_log, *events)
         run.step_token, run.step_started_at, run.updated_at = None, None, now
         db.commit()
-        return serialise_run(run)
+        return serialise_run(run, now)
     finally:
         db.close()
 
@@ -374,8 +569,9 @@ def _set_lock(session_factory, run_uuid, value: Optional[bool]) -> bool:
         db.close()
 
 
-def _set_stage_now(session_factory, run_uuid, token, stage, now, **updates):
-    """Records an intermediate stage (e.g. DEPLOYING) while the step is still running."""
+def _set_stage_now(session_factory, run_uuid, token, stage, now, events=(), **updates):
+    """Records an intermediate stage (e.g. DEPLOYING) while the step is still running, together with
+    any events (e.g. the deployment authorization being used up) in the same transaction."""
     from api.models import RemediationRun
 
     db = session_factory()
@@ -383,7 +579,7 @@ def _set_stage_now(session_factory, run_uuid, token, stage, now, **updates):
         run = db.query(RemediationRun).filter(RemediationRun.id == run_uuid, RemediationRun.step_token == token).first()
         if run is None:
             return False
-        run.audit_log = _append(run.audit_log, _event("STAGE", now, frm=run.stage, to=stage))
+        run.audit_log = _append(run.audit_log, *events, _event("STAGE", now, frm=run.stage, to=stage))
         run.stage, run.updated_at = stage, now
         for key, value in updates.items():
             setattr(run, key, value)
@@ -455,11 +651,18 @@ def advance(session_factory, run_uuid, deps: Deps) -> dict:
 
 # ─── Stage 3: pull request ───
 
-def _patched_content(proposal, base_bytes: bytes) -> bytes:
+def _patched_content(proposal, base_bytes: bytes, base_branch: str = None) -> bytes:
     """Rebuilds the approved file from the base file and the stored diff, and checks both hashes."""
     base_lf = base_bytes.replace(b"\r\n", b"\n")
-    if git_blob_sha(base_lf) != (proposal.base or {}).get("git_blob_sha"):
-        raise WorkflowError("BASE_CHANGED", "the manifest on the default branch is not the one the proposal was validated against")
+    validated = (proposal.base or {}).get("git_blob_sha")
+    current = git_blob_sha(base_lf)
+    if current != validated:
+        where = (proposal.base or {}).get("branch") or (proposal.base or {}).get("source") or "unknown"
+        raise WorkflowError("BASE_CHANGED", (
+            f"the manifest on the PR base branch {base_branch or '(default)'} is not the one the proposal was "
+            f"validated against (base blob {current[:12]} now, {str(validated)[:12]} validated from {where}); "
+            "nothing was pushed. The approved patch cannot be applied to a different file: a new diagnosis and "
+            "proposal against the current base, and a new approval, are needed"))
     try:
         parsed = parse_unified_diff_strict(proposal.unified_diff, proposal.target_file)
         after = apply_unified_diff_strict(base_lf.decode("utf-8"), parsed).encode("utf-8")
@@ -481,18 +684,18 @@ def _publish_pr(session_factory, run, proposal, snap, deps, token, now) -> Outco
             return Outcome(blocked=("GITHUB_NOT_CONFIGURED",
                                     f"GitHub is not configured (missing: {', '.join(info.get('missing', []))}); "
                                     "set GITHUB_TOKEN/GITHUB_REPO or REMEDIATION_REQUIRE_PR=false"))
-        return Outcome(stage=READY_TO_DEPLOY, incident=("REMEDIATING",), next_in=0,
+        # No automatic deployment: the run waits for an explicit, per-run deployment authorization.
+        return Outcome(stage=READY_TO_DEPLOY, incident=("REMEDIATING",), blocked=NEEDS_AUTHORIZATION,
                        updates={"github": {"mode": "skipped", "reason": "REMEDIATION_REQUIRE_PR=false"}},
                        events=[_event("PR_SKIPPED", now, reason="REMEDIATION_REQUIRE_PR=false")],
-                       note="pull request step skipped by configuration")
+                       note="pull request step skipped by configuration; deployment needs an explicit authorization")
     branch = f"autofixops/remediation-{str(proposal.id)[:8]}"
     try:
         pr = gateway.find_pr(branch)
-        base_branch = gateway.default_branch()
-        base_commit = gateway.branch_head(base_branch)
+        base_branch, base_commit = resolve_base_branch(gateway, deps.env)   # REMEDIATION_BASE_BRANCH or default
         if pr is None:
             base_bytes, base_blob = gateway.get_file(proposal.target_file, base_commit)
-            patched = _patched_content(proposal, base_bytes)
+            patched = _patched_content(proposal, base_bytes, base_branch)
             head = gateway.branch_head(branch)
             if head is None:
                 gateway.create_branch(branch, base_commit)
@@ -576,11 +779,32 @@ def _check_pr(session_factory, run, proposal, snap, deps, token, now) -> Outcome
                 return Outcome(stage=FAILED, updates={"github": github}, incident=("ESCALATED",),
                                events=[_event("MERGED_CONTENT_MISMATCH", now, merge_commit=pr["merge_commit_sha"])],
                                note="merged manifest differs from the approved patch; not deployed")
+            # The change must still be on the base branch. A revert PR merged after this one (GitHub's
+            # "Revert" button) or any later overwrite withdraws it: deploying would leave the cluster
+            # ahead of Git, and the next proposal would start from a value the cluster no longer has.
+            base_branch = github.get("base_branch")
+            base_head = gateway.branch_head(base_branch) if base_branch else None
+            if base_head:
+                current, _ = gateway.get_file(proposal.target_file, base_head)
+                if git_blob_sha(current.replace(b"\r\n", b"\n")) != proposal.patched_git_blob_sha:
+                    github["change_still_on_base"] = False
+                    return Outcome(stage=FAILED, updates={"github": github}, incident=("ESCALATED",),
+                                   events=[_event("CHANGE_REVERTED_ON_BASE", now, base_branch=base_branch,
+                                                  base_head=base_head, merge_commit=pr["merge_commit_sha"],
+                                                  detail=f"the merged change is no longer on {base_branch}")],
+                                   note=f"the merged change was reverted on {base_branch} after the merge; not deployed")
+                github["change_still_on_base"] = True
             seen = deps.now()   # when the merge was actually observed, not when the step started
             github.update(merged_content_matches=True, merge_commit_sha=pr["merge_commit_sha"], merged_seen_at=_iso(seen))
-            return Outcome(stage=READY_TO_DEPLOY, updates={"github": github}, next_in=0,
+            if automatic_deploy_allowed(run, snap, deps):
+                # ACTIVE, approved in ACTIVE: the merge of the reviewed PR starts the deployment.
+                return Outcome(stage=READY_TO_DEPLOY, updates={"github": github}, next_in=0,
+                               events=[_event("PR_MERGED", seen, merge_commit=pr["merge_commit_sha"])],
+                               note=f"pull request #{github['pr_number']} merged; deploying (ACTIVE mode)")
+            # Otherwise nothing deploys after a merge: the run waits for an explicit, per-run authorization.
+            return Outcome(stage=READY_TO_DEPLOY, updates={"github": github}, blocked=NEEDS_AUTHORIZATION,
                            events=[_event("PR_MERGED", seen, merge_commit=pr["merge_commit_sha"])],
-                           note=f"pull request #{github['pr_number']} merged")
+                           note=f"pull request #{github['pr_number']} merged; deployment needs an explicit authorization")
         if pr["state"] == "closed":
             return Outcome(stage=FAILED, updates={"github": github}, incident=("ESCALATED",),
                            events=[_event("PR_CLOSED_UNMERGED", now)], note="pull request closed without merge")
@@ -597,8 +821,24 @@ def _target(proposal):
 
 
 def _deploy(session_factory, run, proposal, snap, deps, token, now) -> Outcome:
-    if _shadow(snap, deps):
-        return Outcome(blocked=("SHADOW_MODE", "shadow mode never deploys (set SHADOW_MODE=false and system mode ACTIVE)"))
+    # Every path into this step (Retry, scheduled steps, redelivered tasks) needs an explicit, unused,
+    # unexpired authorization that still matches the run; none can create one. Global SHADOW never
+    # deploys automatically; an explicitly authorized deployment may proceed in SHADOW (recorded).
+    auth, refused = usable_authorization(run, proposal, now)
+    automatic = False
+    if auth is None:
+        # ACTIVE mode: a run approved in ACTIVE whose reviewed PR is merged (with the approved content)
+        # deploys without a separate authorization. Everything else needs the explicit one.
+        try:
+            binding, problem = deploy_binding(run, proposal)
+        except dep.DeployBlocked:
+            binding, problem = None, "invalid target"
+        automatic = bool(binding) and not problem and automatic_deploy_allowed(run, snap, deps)
+        if not automatic:
+            return Outcome(blocked=refused)
+        auth = {"authorization_id": None, "at": _iso(now),
+                "by": {"authenticated": False, "identity": None, "source": "active-mode: approved and merged"}}
+    shadow = _shadow(snap, deps)
     try:
         cfg = dep.deploy_config(deps.env)
         vcfg = rv.verify_config(deps.env)
@@ -608,13 +848,23 @@ def _deploy(session_factory, run, proposal, snap, deps, token, now) -> Outcome:
         return Outcome(blocked=(exc.code, exc.detail))
     if not _set_lock(session_factory, run.id, True):
         return Outcome(blocked=("TARGET_BUSY", f"another remediation is deploying to {target.key}"), next_in=30)
-    if not _set_stage_now(session_factory, run.id, token, DEPLOYING, now):
+    # The authorization is used up in the same write that starts the deployment (single use): any
+    # later attempt, including one after a refusal before a change, needs a new authorization.
+    if automatic:
+        used = _event("DEPLOY_AUTOMATIC", now, basis="approved in ACTIVE and pull request merged",
+                      merge_commit_sha=(run.github or {}).get("merge_commit_sha"), system_mode=snap["system_mode"])
+    else:
+        used = _event(AUTHORIZATION_CONSUMED, now, authorization_id=auth["authorization_id"],
+                      system_mode=snap["system_mode"], shadow=shadow)
+    if not _set_stage_now(session_factory, run.id, token, DEPLOYING, now, events=(used,)):
         _set_lock(session_factory, run.id, None)   # another worker took the step over
         return Outcome()
     kube = dep.Kubectl(cfg, deps.kube_runner)
     deployment = {"mode": "kubectl", "context": cfg.context, "target": target.key, "container": target.container,
                   "resource": target.resource, "field": target.field, "from": target.old_value,
-                  "to": target.new_value, "started_at": _iso(now)}
+                  "to": target.new_value, "started_at": _iso(now),
+                  "authorization_id": auth["authorization_id"], "authorized_by": auth.get("by"),
+                  "authorized_at": auth.get("at"), "system_mode": snap["system_mode"], "shadow": shadow}
     try:
         record = dep.apply_change(kube, target)
     except dep.DeployBlocked as exc:   # nothing changed in the cluster
@@ -662,7 +912,8 @@ def _reconcile(session_factory, run, proposal, snap, deps, kube, target, deploym
     if value == target.old_value:
         _set_lock(session_factory, run.id, None)
         return Outcome(stage=READY_TO_DEPLOY, updates={"deployment": deployment},
-                       blocked=("DEPLOY_INTERRUPTED", f"{why}; the live value is unchanged, safe to retry"))
+                       blocked=("DEPLOY_INTERRUPTED", f"{why}; the live value is unchanged; a new deployment "
+                                                      "authorization is needed to try again"))
     return Outcome(stage=FAILED, updates={"deployment": deployment}, incident=("ESCALATED",),
                    events=[_event("DRIFT_DETECTED", deps.now(), live=str(value))],
                    note=f"{why}; live {target.field} is {value}, changed by someone else - manual review needed")
@@ -732,7 +983,10 @@ def _rollback(session_factory, run, proposal, snap, deps, kube, target, index, d
     now = deps.now()
     result = dep.rollback_change(kube, target, index)
     result.update(reason=why, at=_iso(now))
-    if result["ok"] and (run.github or {}).get("merged"):
+    # Git must follow the cluster as soon as the previous value is back, even when the rollout of the
+    # rollback could not be confirmed (2 Dec 2026, run 0fea4af0: the pods were crash-looping from another
+    # fault, the flag was restored in the cluster, and the merged manifest kept the new value).
+    if result.get("patch_returncode") == 0 and (run.github or {}).get("merged"):
         result["git_revert"] = _revert_pr(run, proposal, snap, deps)
     updates = {"deployment": deployment, "rollback": result}
     if verification is not None:
@@ -755,8 +1009,7 @@ def _revert_pr(run, proposal, snap, deps) -> dict:
         existing = gateway.find_pr(branch)
         if existing:
             return {"created": True, "number": existing["number"], "url": existing["url"]}
-        base_branch = gateway.default_branch()
-        head = gateway.branch_head(base_branch)
+        base_branch, head = resolve_base_branch(gateway, deps.env)   # same base as the remediation PR
         original, _ = gateway.get_file(proposal.target_file, github["base_commit_sha"])
         if git_blob_sha(original.replace(b"\r\n", b"\n")) != (proposal.base or {}).get("git_blob_sha"):
             return {"created": False, "reason": "recorded base commit does not hold the original manifest; revert manually"}
@@ -855,16 +1108,45 @@ Previous value `{_md(values.get('old_value'))}` is recorded. If post-deployment 
 
 # ─── Views ───
 
-def serialise_run(run) -> dict:
+# Events that end a run without a verified fix, and the Stage 3-4 step each one belongs to.
+_FAILURE_STEP = {"PR_FAILED": "pr", "PR_CLOSED_UNMERGED": "merge", "CI_FAILED": "merge",
+                 "MERGED_CONTENT_MISMATCH": "merge", "CHANGE_REVERTED_ON_BASE": "merge",
+                 "DEPLOY_REFUSED": "deploy", "DRIFT_DETECTED": "deploy",
+                 "ROLLED_BACK": None, "ROLLBACK_FAILED": None}
+_FAILURE_CODE = {"PR_CLOSED_UNMERGED": "PR_CLOSED_UNMERGED", "CI_FAILED": "CI_FAILED",
+                 "MERGED_CONTENT_MISMATCH": "MERGED_CONTENT_MISMATCH", "DRIFT_DETECTED": "DRIFT_DETECTED",
+                 "CHANGE_REVERTED_ON_BASE": "CHANGE_REVERTED_ON_BASE"}
+
+
+def run_failure(run) -> Optional[dict]:
+    """Why and at which step a finished run failed, from its audit log (the event that ended it).
+    blocked_code only ever describes a run that is still waiting, so a failed run reports here."""
+    if run is None or run.stage not in (FAILED, ROLLED_BACK, ROLLBACK_FAILED):
+        return None
+    for entry in reversed(run.audit_log or []):
+        name = entry.get("event")
+        if name not in _FAILURE_STEP:
+            continue
+        step = _FAILURE_STEP[name]
+        if step is None:   # rolled back: after a failed rollout, or after failed verification
+            step = "verify" if (run.verification or {}).get("rounds") else "deploy"
+        return {"step": step, "event": name, "code": entry.get("code") or _FAILURE_CODE.get(name, name),
+                "detail": str(entry.get("detail") or entry.get("reason") or "")[:500], "at": entry.get("at")}
+    return {"step": None, "event": None, "code": run.stage, "detail": "", "at": _iso(run.finished_at)}
+
+
+def serialise_run(run, now=None) -> dict:
     if run is None:
         return None
     return {
+        "failure": run_failure(run),
         "id": str(run.id), "incident_id": str(run.incident_id), "proposal_id": str(run.proposal_id),
         "stage": run.stage, "final": run.stage in FINAL_STAGES, "target_key": run.target_key,
         "blocked_code": run.blocked_code, "blocked_detail": run.blocked_detail,
         "decided_by": run.decided_by, "decision_reason": run.decision_reason, "decided_at": _iso(run.decided_at),
         "step_in_progress": bool(run.step_token), "github": run.github, "deployment": run.deployment,
         "verification": run.verification, "rollback": run.rollback, "audit_log": run.audit_log or [],
+        "deploy_authorization": authorization_state(run, now),
         "created_at": _iso(run.created_at), "updated_at": _iso(run.updated_at), "finished_at": _iso(run.finished_at),
     }
 
@@ -876,6 +1158,10 @@ def config_summary(env=None) -> dict:
                "shadow_mode_env": _flag(env, "SHADOW_MODE", "true"),
                "github_repo_set": bool((env.get("GITHUB_REPO") or "").strip()),
                "deploy_mode": (env.get("DEPLOY_MODE") or "disabled").strip().lower()}
+    try:
+        summary["base_branch"] = configured_base_branch(env) or "(repository default branch)"
+    except GitHubError as exc:
+        summary.update(base_branch=None, base_branch_problem=f"{exc.code}: {exc.detail}")
     try:
         cfg = dep.deploy_config(env)
         summary.update(deploy_ready=True, kube_context=cfg.context, allowed_targets=sorted(cfg.allowed_targets))
@@ -938,7 +1224,19 @@ def remediation_view(db, incident_uuid, env=None) -> dict:
     can_decide = bool(proposal and status == VALIDATED and proposal["matches_current_diagnosis"]
                       and incident.status.value == "DIAGNOSED"
                       and (run is None or str(run.proposal_id) != proposal["id"]))
+    # What an approver must send to authorize this run's deployment (it is checked again server-side).
+    deploy_request = None
+    if run is not None and run.stage == READY_TO_DEPLOY:
+        from api.models import PatchProposal
+
+        run_proposal = db.query(PatchProposal).filter(PatchProposal.id == run.proposal_id).first()
+        try:
+            binding, problem = deploy_binding(run, run_proposal) if run_proposal is not None else (None, "no proposal")
+        except dep.DeployBlocked:
+            binding, problem = None, "invalid target"
+        deploy_request = binding if not problem else None
     return {"incident_id": str(incident.id), "incident_status": incident.status.value,
             "proposal": proposal, "can_decide": can_decide, "run": serialise_run(run),
+            "deploy_request": deploy_request,
             "can_close": incident.status.value in ("DIAGNOSED", "ESCALATED") and (run is None or run.stage in FINAL_STAGES),
             "config": config_summary(env), "timeline": incident_timeline(db, incident)}

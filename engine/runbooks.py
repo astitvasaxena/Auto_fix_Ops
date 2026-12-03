@@ -186,7 +186,7 @@ _DOCUMENT_SPECS: List[Dict] = [
         "source": K8S_MANAGE_RESOURCES,
         "additional_sources": [],
         "incident_types": ["HIGH_CPU"],
-        "related_alerts": ["HighCPUUsage"],
+        "related_alerts": ["HighCPUUsage", "TargetAppCPUStarved"],
         "retrieval_terms": "CPU usage is high, CPU spike, CPU stress, busy loop, CPU throttling, slow responses "
                            "under load, CPU limit, cores, millicores",
         "symptom": (

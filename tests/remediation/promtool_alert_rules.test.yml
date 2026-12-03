@@ -1,0 +1,229 @@
+# Prometheus' own rule engine checks monitoring/alert_rules.yml for the CPU Spike outage (incident 57c58d94).
+#   promtool test rules tests/remediation/promtool_alert_rules.test.yml
+#   docker run --rm -v "<repo>:/repo:ro" -w /repo --entrypoint promtool prom/prometheus:v2.54.1 \
+#     test rules tests/remediation/promtool_alert_rules.test.yml
+# Series are sampled every 15 s like the scrape; the work backlog grows ~0.23 s/s (650m of work for a 500m
+# limit) and the CPU is pinned at 0.5 cores, as measured for 57c58d94 before the pod left the scrape.
+# The last case is the CPU dip of the 30 Nov rehearsal (duplicate incident 28a78b85), held by keep_firing_for.
+rule_files:
+  - ../../monitoring/alert_rules.yml
+
+evaluation_interval: 15s
+
+tests:
+  # The not-ready pod stays scraped (publishNotReadyAddresses): Prometheus sees the degradation itself.
+  - interval: 15s
+    input_series:
+      - series: 'up{job="autofixops-target", instance="172.20.0.3:30081"}'
+        values: '1x40'
+      - series: 'process_cpu_seconds_total{job="autofixops-target", instance="172.20.0.3:30081"}'
+        values: '0+7.5x40'
+      - series: 'target_app_cpu_limit_cores{job="autofixops-target", instance="172.20.0.3:30081"}'
+        values: '0.5x40'
+      - series: 'target_app_work_backlog_seconds{job="autofixops-target", instance="172.20.0.3:30081"}'
+        values: '0+3.5x40'
+    alert_rule_test:
+      - eval_time: 60s          # backlog 14 s: still below the readiness threshold
+        alertname: TargetAppCPUStarved
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: TargetAppCPUStarved
+        exp_alerts:
+          - exp_labels:
+              alertname: TargetAppCPUStarved
+              severity: critical
+              namespace: autofixops
+              pod: autofixops-target-app
+              container: target-app
+              job: autofixops-target
+              instance: 172.20.0.3:30081
+            exp_annotations:
+              summary: "Target app is CPU-starved and out of service (readiness failing)"
+              description: >
+                Container target-app in pod autofixops-target-app is running at its CPU
+                limit and its work is waiting for CPU beyond the readiness threshold, so
+                its readiness probe fails and it is out of service. The process is alive.
+      - eval_time: 5m           # alive and scraped: never reported as "completely unreachable"
+        alertname: TargetAppDown
+        exp_alerts: []
+
+  # CPU busy but keeping up (no backlog): not starvation.
+  - interval: 15s
+    input_series:
+      - series: 'up{job="autofixops-target", instance="t"}'
+        values: '1x40'
+      - series: 'process_cpu_seconds_total{job="autofixops-target", instance="t"}'
+        values: '0+7.5x40'
+      - series: 'target_app_cpu_limit_cores{job="autofixops-target", instance="t"}'
+        values: '0.5x40'
+      - series: 'target_app_work_backlog_seconds{job="autofixops-target", instance="t"}'
+        values: '0x40'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: TargetAppCPUStarved
+        exp_alerts: []
+
+  # Recovery: the fault expires at 3 m (no backlog from 3m15s), the alert keeps firing for the 2 minutes of
+  # keep_firing_for and then resolves.
+  - interval: 15s
+    input_series:
+      - series: 'up{job="autofixops-target", instance="t"}'
+        values: '1x40'
+      - series: 'process_cpu_seconds_total{job="autofixops-target", instance="t"}'
+        values: '0+7.5x12 90+0.1x28'
+      - series: 'target_app_cpu_limit_cores{job="autofixops-target", instance="t"}'
+        values: '0.5x40'
+      - series: 'target_app_work_backlog_seconds{job="autofixops-target", instance="t"}'
+        values: '0+3.5x12 0x28'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: TargetAppCPUStarved
+        exp_alerts:
+          - exp_labels:
+              alertname: TargetAppCPUStarved
+              severity: critical
+              namespace: autofixops
+              pod: autofixops-target-app
+              container: target-app
+              job: autofixops-target
+              instance: t
+            exp_annotations:
+              summary: "Target app is CPU-starved and out of service (readiness failing)"
+              description: >
+                Container target-app in pod autofixops-target-app is running at its CPU
+                limit and its work is waiting for CPU beyond the readiness threshold, so
+                its readiness probe fails and it is out of service. The process is alive.
+      - eval_time: 5m           # recovered 105 s ago: still inside keep_firing_for
+        alertname: TargetAppCPUStarved
+        exp_alerts:
+          - exp_labels:
+              alertname: TargetAppCPUStarved
+              severity: critical
+              namespace: autofixops
+              pod: autofixops-target-app
+              container: target-app
+              job: autofixops-target
+              instance: t
+            exp_annotations:
+              summary: "Target app is CPU-starved and out of service (readiness failing)"
+              description: >
+                Container target-app in pod autofixops-target-app is running at its CPU
+                limit and its work is waiting for CPU beyond the readiness threshold, so
+                its readiness probe fails and it is out of service. The process is alive.
+      - eval_time: 6m           # recovered 165 s ago: keep_firing_for has expired
+        alertname: TargetAppCPUStarved
+        exp_alerts: []
+
+  # Before the Service change (the 57c58d94 failure): the pod leaves the scrape when it turns not ready, every
+  # series stops and only TargetAppDown fires, calling a running pod "completely unreachable".
+  - interval: 15s
+    input_series:
+      - series: 'up{job="autofixops-target", instance="t"}'
+        values: '1x5 0x35'
+      - series: 'process_cpu_seconds_total{job="autofixops-target", instance="t"}'
+        values: '0+7.5x5 stale'
+      - series: 'target_app_cpu_limit_cores{job="autofixops-target", instance="t"}'
+        values: '0.5x5 stale'
+      - series: 'target_app_work_backlog_seconds{job="autofixops-target", instance="t"}'
+        values: '0+3.5x5 stale'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: TargetAppCPUStarved
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: TargetAppDown
+        exp_alerts:
+          - exp_labels:
+              alertname: TargetAppDown
+              severity: critical
+              namespace: autofixops
+              pod: autofixops-target-app
+              container: target-app
+              job: autofixops-target
+              instance: t
+            exp_annotations:
+              summary: "Target app is completely unreachable"
+              description: >
+                The target-app scrape target is unreachable: Prometheus scrape
+                failures indicate the application is down or not ready (for example
+                a container that keeps crashing).
+
+  # One continuous CPU fault with a dip (incident 28a78b85): the work backlog keeps growing the whole time,
+  # but from 5m the CPU drops to 0.3 cores (60% of the limit) for 60 s, as when the AI diagnosis ran on the
+  # same host. The CPU condition is false for ~90 s (the 1m rate window), shorter than keep_firing_for:
+  # both alerts stay firing (without keep_firing_for both resolved and fired again: a second incident).
+  - interval: 15s
+    input_series:
+      - series: 'up{job="autofixops-target", instance="t"}'
+        values: '1x60'
+      - series: 'target_app_cpu_limit_cores{job="autofixops-target", instance="t"}'
+        values: '0.5x60'
+      - series: 'target_app_work_backlog_seconds{job="autofixops-target", instance="t"}'
+        values: '0+3.5x60'
+      - series: 'process_cpu_seconds_total{job="autofixops-target", instance="t"}'
+        values: '0+7.5x20 154.5+4.5x3 175.5+7.5x35'
+    promql_expr_test:     # the dip is real: the CPU part of both rules is false in it, true before and after
+      - expr: count(rate(process_cpu_seconds_total{job="autofixops-target"}[1m]) / on(instance) target_app_cpu_limit_cores{job="autofixops-target"} > 0.9)
+        eval_time: 5m
+        exp_samples:
+          - labels: '{}'
+            value: 1
+      - expr: count(rate(process_cpu_seconds_total{job="autofixops-target"}[1m]) / on(instance) target_app_cpu_limit_cores{job="autofixops-target"} > 0.9)
+        eval_time: 6m
+        exp_samples: []
+      - expr: count(rate(process_cpu_seconds_total{job="autofixops-target"}[1m]) / on(instance) target_app_cpu_limit_cores{job="autofixops-target"} > 0.9)
+        eval_time: 7m30s
+        exp_samples:
+          - labels: '{}'
+            value: 1
+    alert_rule_test:
+      - eval_time: 5m           # before the dip
+        alertname: TargetAppCPUStarved
+        exp_alerts: &starved_t
+          - exp_labels:
+              alertname: TargetAppCPUStarved
+              severity: critical
+              namespace: autofixops
+              pod: autofixops-target-app
+              container: target-app
+              job: autofixops-target
+              instance: t
+            exp_annotations:
+              summary: "Target app is CPU-starved and out of service (readiness failing)"
+              description: >
+                Container target-app in pod autofixops-target-app is running at its CPU
+                limit and its work is waiting for CPU beyond the readiness threshold, so
+                its readiness probe fails and it is out of service. The process is alive.
+      - eval_time: 6m           # in the dip: the condition is false, the alert is not resolved
+        alertname: TargetAppCPUStarved
+        exp_alerts: *starved_t
+      - eval_time: 6m45s        # condition back: still the same firing alert (not pending again)
+        alertname: TargetAppCPUStarved
+        exp_alerts: *starved_t
+      - eval_time: 12m          # the fault goes on: still firing
+        alertname: TargetAppCPUStarved
+        exp_alerts: *starved_t
+      - eval_time: 5m
+        alertname: HighCPUUsage
+        exp_alerts: &high_t
+          - exp_labels:             # no job label: the division with on(instance) keeps only instance
+              alertname: HighCPUUsage
+              severity: warning
+              namespace: autofixops
+              pod: autofixops-target-app
+              container: target-app
+              instance: t
+            exp_annotations:
+              summary: "High CPU usage on autofixops-target-app"
+              description: >
+                Container target-app in pod autofixops-target-app is using nearly
+                all of its CPU limit and is being throttled.
+      - eval_time: 6m
+        alertname: HighCPUUsage
+        exp_alerts: *high_t
+      - eval_time: 6m45s        # HighCPUUsage has for: 1m: without keep_firing_for it would be pending here
+        alertname: HighCPUUsage
+        exp_alerts: *high_t
+      - eval_time: 12m
+        alertname: HighCPUUsage
+        exp_alerts: *high_t

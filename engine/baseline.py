@@ -1,7 +1,7 @@
 import logging
 from typing import Dict, Any, Optional
 
-from engine.patch_generator import format_cpu, parse_cpu
+from engine.patch_generator import format_cpu, format_memory, parse_cpu, parse_memory
 from engine.patch_safety import FEATURE_FLAG
 from engine.telemetry import LEAK_GROWTH_MIB_PER_MIN
 
@@ -9,6 +9,9 @@ logger = logging.getLogger("autofixops")
 
 # CPU usage at or above this share of the CPU limit counts as starved (the HighCPUUsage threshold).
 CPU_STARVED_SHARE = 0.9
+# Restarts with the last termination OOMKilled that make a crash loop a memory-limit problem. Same
+# evidence as engine.patch_proposer.OOM_MIN_RESTARTS (a test keeps the two equal).
+OOM_CRASH_MIN_RESTARTS = 2
 
 
 def _number(value) -> Optional[float]:
@@ -42,6 +45,7 @@ class RuleBasedDiagnosisEngine:
         self.rules = {
             # CPU alerts
             "HighCPUUsage": self._handle_cpu_spike,
+            "TargetAppCPUStarved": self._handle_cpu_spike,
             # Memory alerts
             "TargetAppMemoryLeak": self._handle_memory_leak,
             "HighMemoryUsage": self._handle_memory_leak,
@@ -65,8 +69,9 @@ class RuleBasedDiagnosisEngine:
         return handler(context)
 
     def _from_evidence(self, context: Dict) -> Optional[Dict]:
-        """Two failures the alert name alone cannot tell apart, decided from code-collected evidence
-        (Prometheus telemetry and read-only Kubernetes state). Anything else uses the alert-name rule."""
+        """Failures the alert name alone cannot tell apart, decided from code-collected evidence
+        (Prometheus telemetry and read-only Kubernetes state): a leak, a crash loop caused by OOM kills
+        at the memory limit, and CPU starvation. Anything else uses the alert-name rule."""
         k8s = context.get("kubernetes") if isinstance(context.get("kubernetes"), dict) else {}
         s = k8s.get("summary") if k8s.get("available") is True and isinstance(k8s.get("summary"), dict) else None
         if s is None:
@@ -82,6 +87,9 @@ class RuleBasedDiagnosisEngine:
                 "action": {"type": "DISABLE_FEATURE_FLAG", "target": context.get("target_pod"),
                            "flag": FEATURE_FLAG, "patch_value": "false"},
             }
+        oom = self._oom_crash_loop(s, growth, context.get("target_pod"))
+        if oom:
+            return oom
         peak, limit = _cpu_peak(context), s.get("live_cpu_limit")
         try:
             limit_cores = parse_cpu(limit) / 1000.0 if limit else None
@@ -102,6 +110,33 @@ class RuleBasedDiagnosisEngine:
             }
         return None
         
+    @staticmethod
+    def _oom_crash_loop(s: Dict, growth: Optional[float], target_pod) -> Optional[Dict]:
+        """A container restarted at least OOM_CRASH_MIN_RESTARTS times whose last termination was
+        OOMKilled, with memory not growing like a leak: the memory limit, not a liveness probe or a
+        release, is what kills it. The reasoning states the evidence as Kubernetes reports it."""
+        restarts = s.get("restart_count")
+        if (s.get("last_termination_reason") != "OOMKilled" or not isinstance(restarts, int)
+                or isinstance(restarts, bool) or restarts < OOM_CRASH_MIN_RESTARTS
+                or (growth is not None and growth >= LEAK_GROWTH_MIB_PER_MIN)):
+            return None
+        limit, liveness, waiting = s.get("live_memory_limit"), s.get("liveness_failures"), s.get("waiting_reason")
+        action = {"type": "INCREASE_MEMORY_LIMIT", "target": target_pod}
+        try:
+            action["patch_value"] = format_memory(parse_memory(limit) * 2)   # bounded again by the patch generator
+        except (TypeError, ValueError):
+            pass
+        probes = (f"{liveness} liveness probe failure(s)" if isinstance(liveness, int) and not isinstance(liveness, bool)
+                  else "no liveness probe failure count")
+        return {
+            "root_cause_classification": "CRASH_LOOP_BACKOFF",
+            "confidence": 1.0,
+            "reasoning": (f"The container was OOMKilled (exit code {s.get('last_exit_code')}) with {restarts} restarts "
+                          f"at its {limit} memory limit" + (f" and is waiting in {waiting}" if waiting else "") +
+                          f"; Kubernetes reports {probes}. The restarts come from exceeding the memory limit."),
+            "action": action,
+        }
+
     def _handle_cpu_spike(self, context: Dict):
         return {
             "root_cause_classification": "CPU_RESOURCE_STARVATION",
@@ -129,7 +164,8 @@ class RuleBasedDiagnosisEngine:
         return {
             "root_cause_classification": "CRASH_LOOP_BACKOFF",
             "confidence": 1.0,
-            "reasoning": "Liveness failures triggered backoff.",
+            "reasoning": ("Crash-loop or target-down alert; the cause is not determined from Kubernetes evidence "
+                          "(check the last termination reason, probe failures and logs)."),
             "action": {
                 "type": "ROLLBACK_DEPLOYMENT",
                 "target": context.get("target_pod")

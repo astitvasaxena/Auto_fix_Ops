@@ -29,6 +29,7 @@ MIGRATIONS = [
     ("incidents", "resolved_target",       'JSON'),
     ("incidents", "status_timeline",       'JSON'),
     ("incidents", "ai_report",             'JSON'),
+    ("incidents", "alert_resolved_at",     'TIMESTAMP'),
 
     # remediation_audits
     ("remediation_audits", "project_id",          'UUID'),

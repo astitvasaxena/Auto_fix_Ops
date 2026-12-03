@@ -40,8 +40,9 @@ def parse_memory(value: str) -> int:
 
 
 def format_memory(bytes_val: int) -> str:
-    """Converts bytes back to Kubernetes memory string."""
-    if bytes_val >= 1024**3:
+    """Converts bytes back to Kubernetes memory string. Whole gibibytes are written as Gi; any other
+    value keeps its size in Mi (1600Mi stays 1600Mi: flooring it to 1Gi silently lost 576Mi)."""
+    if bytes_val >= 1024**3 and bytes_val % (1024**3) == 0:
         return f"{bytes_val // (1024**3)}Gi"
     if bytes_val >= 1024**2:
         return f"{bytes_val // (1024**2)}Mi"
