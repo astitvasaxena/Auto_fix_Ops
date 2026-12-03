@@ -8,8 +8,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy import func
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import asyncio
+import re
 
 from .database import init_relational_db, get_db, incident_contexts_collection, logger
 from .models import (
@@ -24,8 +25,10 @@ from .config_helpers import (
 )
 from workers.tasks import build_incident_context, execute_remediation
 from .events import ws_manager, redis_listener, emit_sync
-from .patch_proposals import router as patch_proposals_router
-from .remediation import router as remediation_router
+from .patch_proposals import router as patch_proposals_router, require_json
+from .remediation import router as remediation_router, require_approver
+from engine.patch_routing import clean_actor
+from pydantic import BaseModel, ConfigDict, Field
 
 app = FastAPI(title="AutoFixOps API Gateway")
 app.include_router(patch_proposals_router)   # Stage 2: AI patch proposals (proposal only, never applied)
@@ -78,7 +81,59 @@ _CLOSED_STATUSES = [
 
 
 # Alerts about the same target that describe one outage (memory pressure turning into restarts).
-_ALERT_GROUPS = (("TargetAppDown", "TargetAppCrashLoop", "TargetAppMemoryLeak", "HighMemoryUsage", "HighCPUUsage"),)
+_ALERT_GROUPS = (("TargetAppDown", "TargetAppCrashLoop", "TargetAppMemoryLeak", "HighMemoryUsage", "HighCPUUsage",
+                  "TargetAppCPUStarved"),)
+
+
+_FRACTION = re.compile(r"\.(\d+)")
+
+
+def _alert_time(value) -> Optional[datetime]:
+    """An Alertmanager timestamp (startsAt/endsAt, RFC 3339) as naive UTC, or None when it is
+    missing, unparseable or Alertmanager's zero time (0001-01-01T00:00:00Z)."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text[-1] in "Zz":
+        text = text[:-1] + "+00:00"
+    text = _FRACTION.sub(lambda m: "." + m.group(1)[:6].ljust(6, "0"), text, count=1)   # ns -> µs
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone(timezone.utc).replace(tzinfo=None)
+    return parsed if parsed.year > 1 else None
+
+
+def _note_alert(incident, kind: str, note: str, **fields):
+    """Appends an alert event to the incident timeline as a NOTE entry (never a status change)."""
+    incident.status_timeline = list(incident.status_timeline or []) + [{
+        "status": incident.status.value, "event": "NOTE", "alert_event": kind, "note": note[:300],
+        "timestamp": datetime.utcnow().isoformat(), **fields}]
+
+
+def _is_new_outage(incident, starts_at: Optional[datetime]) -> bool:
+    """True when Alertmanager reported the incident's own alert resolved and this alert did not start
+    before that: a new firing episode, so a new incident. An alert without a usable startsAt after a
+    resolution cannot be shown to belong to the resolved outage and is treated as new as well."""
+    if incident.alert_resolved_at is None:
+        return False
+    return starts_at is None or starts_at > incident.alert_resolved_at
+
+
+def _note_merged(incident, alert_name: str, starts_raw) -> bool:
+    """Records an alert merged into the incident, once per alert episode. Re-notifications of the
+    incident's own alert are not recorded. Returns True when a note was added."""
+    key = f"{alert_name}@{starts_raw or '?'}"
+    own = incident.raw_payload_cache or {}
+    own_key = f"{(own.get('labels') or {}).get('alertname') or incident.alert_name}@{own.get('startsAt') or '?'}"
+    if key == own_key or any(e.get("alert_key") == key for e in incident.status_timeline or []):
+        return False
+    _note_alert(incident, "ALERT_MERGED",
+                f"Alert {alert_name} (started {starts_raw or 'unknown'}) merged into this incident as the same outage",
+                alert_key=key)
+    return True
 
 
 def _incident_source(incident) -> str:
@@ -136,10 +191,22 @@ async def receive_alert(
                 .first()
             )
             if incident:
+                # Record that this outage ended (Alertmanager's endsAt); the incident itself stays open
+                # for its remediation or a human, but no longer absorbs alerts that start afterwards.
+                ended = _alert_time(alert.get("endsAt")) or datetime.utcnow()
+                incident.alert_resolved_at = ended
+                _note_alert(incident, "ALERT_RESOLVED",
+                            f"Alertmanager reported {alert_name} resolved (ended {ended.isoformat()}Z); "
+                            f"an alert starting later opens a new incident")
+                db.commit()
                 logger.info(
                     f"[ALERTMANAGER RESOLVED] Received resolved webhook for active incident {incident.id} "
-                    f"({alert_name}, current status: {incident.status.value})."
+                    f"({alert_name}, current status: {incident.status.value}); alert ended {ended.isoformat()}Z."
                 )
+                try:
+                    emit_sync("incident.alert_resolved", {"alert_name": alert_name}, str(incident.id))
+                except Exception as e:
+                    logger.error(f"[WS] Failed to emit incident.alert_resolved: {e}")
             else:
                 logger.info(f"[ALERTMANAGER RESOLVED] No active incident found for {alert_name}.")
             continue
@@ -161,12 +228,26 @@ async def receive_alert(
             .order_by(Incident.created_at.desc())
             .first()
         )
+        starts_at = _alert_time(alert.get("startsAt"))
+        if active_incident and _is_new_outage(active_incident, starts_at):
+            logger.info(
+                f"[DEDUP] Incident {active_incident.id}'s alert resolved at "
+                f"{active_incident.alert_resolved_at.isoformat()}Z; alert '{alert_name}' started "
+                f"{alert.get('startsAt') or 'at an unknown time'}: a new outage, creating a new incident."
+            )
+            active_incident = None
         if active_incident:
             logger.info(
                 f"[DEDUP] Active incident {active_incident.id} already in progress for "
                 f"alert '{alert_name}' (status: {active_incident.status.value}). "
                 f"Skipping duplicate creation."
             )
+            if _note_merged(active_incident, alert_name, alert.get("startsAt")):
+                db.commit()
+                try:
+                    emit_sync("incident.alert_merged", {"alert_name": alert_name}, str(active_incident.id))
+                except Exception as e:
+                    logger.error(f"[WS] Failed to emit incident.alert_merged: {e}")
             processed_incidents.append(str(active_incident.id))
             continue
 
@@ -482,9 +563,47 @@ async def check_prometheus_health(db: Session = Depends(get_db)):
         raise HTTPException(status_code=502, detail=f"Failed to reach Prometheus: {e}")
 
 
+# The target's own readiness threshold (READY_MAX_BACKLOG_S in kubernetes_integration/target_app/app.py).
+TARGET_READY_MAX_BACKLOG_S = 15.0
+_TARGET_HEALTH_QUERIES = {
+    "up": 'up{job="autofixops-target"}',
+    "ready": 'target_app_ready{job="autofixops-target"}',
+    "backlog": 'target_app_work_backlog_seconds{job="autofixops-target"}',
+}
+
+
+def target_health_status(up: list, ready: list, backlog: list) -> dict:
+    """HEALTHY / DEGRADED / DOWN / UNKNOWN from what Prometheus measured (instant-query results).
+
+    DOWN: no scraped process answers (the TargetAppDown signal). DEGRADED: the process answers but
+    reports itself not ready (target_app_ready 0, or older images: work backlog above the readiness
+    threshold), e.g. CPU-starved and out of service. A fault being injected is never evidence."""
+    def values(results):
+        out = []
+        for r in results or []:
+            try:
+                out.append(float(r["value"][1]))
+            except (KeyError, IndexError, TypeError, ValueError):
+                continue
+        return out
+
+    up_values = values(up)
+    if not up_values:
+        return {"status": "UNKNOWN", "detail": "No scrape data for target."}
+    if not any(v == 1 for v in up_values):
+        return {"status": "DOWN", "detail": "Prometheus cannot scrape the target: no process answers."}
+    ready_values, backlog_values = values(ready), values(backlog)
+    if ready_values and any(v == 0 for v in ready_values):
+        return {"status": "DEGRADED", "detail": "The target answers but reports itself not ready (/ready 503)."}
+    if not ready_values and any(v > TARGET_READY_MAX_BACKLOG_S for v in backlog_values):
+        return {"status": "DEGRADED", "detail": (f"The target answers but its work backlog exceeds the "
+                                                 f"{TARGET_READY_MAX_BACKLOG_S:g}s readiness threshold.")}
+    return {"status": "HEALTHY"}
+
+
 @app.get("/api/v1/target/health")
 async def check_target_health(db: Session = Depends(get_db)):
-    """Target app HEALTHY/DOWN from Prometheus' `up` series (same signal as the TargetAppDown alert)."""
+    """Target app HEALTHY/DEGRADED/DOWN from what Prometheus measures (see target_health_status)."""
     config = db.query(ProjectConfig).first()
     prom_url = (
         (config.prometheus_url if config else None)
@@ -494,17 +613,13 @@ async def check_target_health(db: Session = Depends(get_db)):
         return {"status": "UNKNOWN", "detail": "No Prometheus URL configured."}
     try:
         import httpx
+        results = {}
         async with httpx.AsyncClient(timeout=5.0) as client:
-            resp = await client.get(
-                f"{prom_url.rstrip('/')}/api/v1/query",
-                params={"query": 'up{job="autofixops-target"}'},
-            )
-        resp.raise_for_status()
-        results = resp.json().get("data", {}).get("result", [])
-        if not results:
-            return {"status": "UNKNOWN", "detail": "No scrape data for target."}
-        up = any(float(r["value"][1]) == 1 for r in results)
-        return {"status": "HEALTHY" if up else "DOWN"}
+            for key, query in _TARGET_HEALTH_QUERIES.items():
+                resp = await client.get(f"{prom_url.rstrip('/')}/api/v1/query", params={"query": query})
+                resp.raise_for_status()
+                results[key] = resp.json().get("data", {}).get("result", [])
+        return target_health_status(results["up"], results["ready"], results["backlog"])
     except Exception as e:
         return {"status": "UNKNOWN", "detail": f"Failed to query Prometheus: {e}"}
 
@@ -513,17 +628,31 @@ async def check_target_health(db: Session = Depends(get_db)):
 # ENDPOINT 7: System Mode (Kill Switch)
 # ════════════════════════════════════════════════════════════
 
-@app.post("/api/v1/system/mode")
-async def update_system_mode(request: Request):
-    body = await request.json()
-    mode = body.get("mode", "").upper()
-    reason = body.get("reason", "")
+class SystemModeIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    mode: str = Field(max_length=16)
+    reason: Optional[str] = Field(default=None, max_length=500)
 
+
+@app.post("/api/v1/system/mode", dependencies=[Depends(require_json)])
+def update_system_mode(body: SystemModeIn, request: Request, actor: dict = Depends(require_approver)):
+    """Changes the global mode. Protected like a remediation approval: APPROVER_TOKENS bearer token
+    when configured, otherwise loopback + local Host + dashboard Origin only; JSON bodies only (no
+    cross-site form posts). Switching to ACTIVE needs a reason. Every change is recorded with the
+    verified actor and request metadata (system_mode_changes)."""
+    mode = body.mode.strip().upper()
     if mode not in ("ACTIVE", "SHADOW", "DISABLED"):
         raise HTTPException(status_code=400, detail=f"Invalid mode: {mode}. Use ACTIVE, SHADOW, or DISABLED.")
-
-    set_system_mode(mode, reason)
-    return {"status": "updated", "system_mode": mode}
+    reason = (body.reason or "").strip() or None
+    if mode == "ACTIVE" and not reason:
+        raise HTTPException(status_code=422, detail="REASON_REQUIRED: switching to ACTIVE needs a reason; it is recorded")
+    who = {**clean_actor(actor),
+           "origin": (request.headers.get("origin") or "")[:200] or None,
+           "referer": (request.headers.get("referer") or "")[:300] or None}
+    saved = set_system_mode(mode, reason, actor=who)
+    if saved is None:
+        raise HTTPException(status_code=503, detail="MODE_NOT_SAVED: the system mode could not be written and is unchanged")
+    return {"status": "updated", "system_mode": mode, "previous_mode": saved["previous"]}
 
 
 @app.get("/api/v1/system/mode")
@@ -691,6 +820,22 @@ async def inject_chaos(request: Request, db: Session = Depends(get_db)):
             status_code=502,
             detail=f"Failed to reach target at {url}: {str(e)}. Target application on port 8001 may be offline or stopped."
         )
+
+    if fault_type == "cpu_spike":
+        # A busy loop in one request thread does not prove degradation: on a process without a CPU
+        # limit it takes one core and the app keeps serving (/ready 200). No incident is created here;
+        # HighCPUUsage / TargetAppCPUStarved must detect it from what Prometheus measures.
+        logger.info("[CHAOS] cpu_spike: no incident created; detection must come from Prometheus/Alertmanager")
+        return {
+            "status": "injected",
+            "incident_id": None,
+            "incident_created": False,
+            "note": "No incident is created for a CPU spike: Prometheus must measure the degradation.",
+            "fault_type": fault_type,
+            "target": f"{target_url}{endpoint}",
+            "response_code": response_code,
+            "cooldown_seconds": CHAOS_COOLDOWN_SECONDS,
+        }
 
     # Create an incident so the remediation pipeline picks it up
     fault_to_alert = {

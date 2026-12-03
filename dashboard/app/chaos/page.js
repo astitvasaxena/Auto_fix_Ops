@@ -113,7 +113,7 @@ export default function ChaosPage() {
       });
       setResults((r) => ({ ...r, [faultId]: {
         type: 'success',
-        msg: `Injected: ${res.target} → ${res.response_code}`
+        msg: `Injected: ${res.target} → ${res.response_code}${res.incident_created === false ? `. ${res.note}` : ''}`
       }}));
       setConfirms((c) => ({ ...c, [faultId]: '' }));
       // Start cooldown timer

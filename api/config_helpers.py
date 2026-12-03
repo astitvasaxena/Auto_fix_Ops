@@ -156,22 +156,30 @@ def get_default_project_id() -> Optional[str]:
 
 # ─── System Mode (Kill Switch) ───
 
+def _fail_closed_mode(cached) -> str:
+    """The mode to assume when it cannot be read: SHADOW, or DISABLED if that is what was last read.
+    Never ACTIVE: an unreadable or missing setting must not enable automatic actions."""
+    return "DISABLED" if cached and cached[0] == "DISABLED" else "SHADOW"
+
+
 def get_system_mode() -> str:
     """
     Returns the current system mode. Checked at top of every Celery task.
-    Returns 'ACTIVE' on any error (fail-open for task execution, not for safety).
+    Fails closed: a missing row is created as SHADOW, and any error returns SHADOW (or DISABLED
+    if that was the last mode read), never ACTIVE.
     """
     now = time.time()
     cached = _system_cache.get("global")
     if cached and (now - cached[1]) < CONFIG_TTL_SECONDS:
         return cached[0]
 
-    db = SessionLocal()
+    db = None
     try:
+        db = SessionLocal()
         sys_config = db.query(SystemConfig).filter(SystemConfig.id == "global").first()
         if not sys_config:
-            # Create default ACTIVE config
-            sys_config = SystemConfig(id="global", system_mode=SystemMode.ACTIVE)
+            # No configuration yet: start in SHADOW (nothing is applied automatically)
+            sys_config = SystemConfig(id="global", system_mode=SystemMode.SHADOW)
             db.add(sys_config)
             db.commit()
 
@@ -179,42 +187,60 @@ def get_system_mode() -> str:
         _system_cache["global"] = (mode, now)
         return mode
     except Exception as e:
-        logger.error(f"[SYSTEM] Failed to fetch system mode: {e}")
-        return cached[0] if cached else "ACTIVE"
+        logger.error(f"[SYSTEM] Failed to fetch system mode, assuming {_fail_closed_mode(cached)}: {e}")
+        return _fail_closed_mode(cached)
     finally:
-        db.close()
+        if db is not None:
+            db.close()
 
 
-def set_system_mode(mode: str, reason: str = None):
-    """Updates the global system mode. Invalidates cache."""
+def _who(actor: Optional[dict]) -> str:
+    actor = actor or {}
+    if actor.get("authenticated") and actor.get("identity"):
+        return f"{actor['identity']} (token)"
+    return f"unauthenticated local user {actor.get('client_host') or 'unknown host'}"
+
+
+def set_system_mode(mode: str, reason: str = None, actor: Optional[dict] = None) -> Optional[dict]:
+    """Updates the global system mode, records who changed it (system_mode_changes) and
+    invalidates the cache. Returns {"previous": mode} when saved, None when nothing was saved."""
     import datetime
+
+    from .models import SystemModeChange
+
+    now = datetime.datetime.utcnow()
     db = SessionLocal()
     try:
         sys_config = db.query(SystemConfig).filter(SystemConfig.id == "global").first()
+        previous = sys_config.system_mode.value if sys_config else None
         if not sys_config:
             sys_config = SystemConfig(id="global")
             db.add(sys_config)
 
         sys_config.system_mode = SystemMode(mode)
         sys_config.disabled_reason = reason if mode == "DISABLED" else None
-        sys_config.disabled_at = datetime.datetime.utcnow() if mode == "DISABLED" else None
+        sys_config.disabled_at = now if mode == "DISABLED" else None
+        db.add(SystemModeChange(changed_at=now, from_mode=previous, to_mode=mode, reason=reason,
+                                actor=dict(actor or {})))
         db.commit()
-
-        _system_cache.pop("global", None)
-        logger.info(f"[SYSTEM] Mode changed to {mode}" + (f" — reason: {reason}" if reason else ""))
-        
-        # Emit WebSocket event
-        try:
-            from .events import emit_sync
-            emit_sync("system.mode_changed", {"mode": mode, "reason": reason})
-        except Exception as ws_e:
-            logger.error(f"[WS] Failed to emit system.mode_changed: {ws_e}")
-            
     except Exception as e:
-        logger.error(f"[SYSTEM] Failed to set system mode: {e}")
+        logger.error(f"[SYSTEM] Failed to set system mode to {mode}; it is unchanged: {e}")
         db.rollback()
+        return None
     finally:
         db.close()
+
+    _system_cache.pop("global", None)
+    logger.info(f"[SYSTEM] Mode changed {previous or '(unset)'} -> {mode} by {_who(actor)}"
+                + (f" from origin {actor.get('origin')}" if actor and actor.get("origin") else "")
+                + (f" — reason: {reason}" if reason else ""))
+    try:
+        from .events import emit_sync
+        emit_sync("system.mode_changed", {"mode": mode, "previous": previous, "reason": reason,
+                                          "by": _who(actor)})
+    except Exception as ws_e:
+        logger.error(f"[WS] Failed to emit system.mode_changed: {ws_e}")
+    return {"previous": previous}
 
 
 def is_system_disabled() -> bool:

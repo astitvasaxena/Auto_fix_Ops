@@ -5,14 +5,14 @@
 // the buttons only send a decision (and the proposal id the human reviewed).
 import { useCallback, useEffect, useState } from 'react';
 import { api } from '../lib/api';
-import { RUN_STAGE_INFO, blockedText, ciInfo, lastRound, runSteps, stabilityProgress } from '../lib/pipeline.mjs';
+import { readToken, saveToken } from '../lib/approverToken';
+import { blockedText, ciInfo, failureInfo, lastRound, mergedContentLabel, runStageInfo, runSteps, stabilityProgress } from '../lib/pipeline.mjs';
 
 const H3 = { fontSize: 14, color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.5px' };
 const LABEL = { fontSize: 12, color: 'var(--text-muted)', marginBottom: 6, textTransform: 'uppercase', letterSpacing: '0.5px' };
 const BOX = { background: 'var(--bg-secondary)', padding: 12, borderRadius: 8 };
 const STEP_ICON = { completed: '✅', active: '⏳', warning: '⚠️', failed: '❌', skipped: '⏭', idle: '○' };
 const STEP_COLOR = { completed: 'var(--success)', active: 'var(--info)', warning: 'var(--warning)', failed: 'var(--error)', skipped: 'var(--text-muted)', idle: 'var(--text-muted)' };
-const TOKEN_KEY = 'autofixops.approverToken';
 const POLL_MS = 4000;
 
 function Section({ label, children }) {
@@ -22,14 +22,6 @@ function Section({ label, children }) {
       {children}
     </div>
   );
-}
-
-function readToken() {
-  try { return window.sessionStorage.getItem(TOKEN_KEY) || ''; } catch { return ''; }
-}
-
-function saveToken(value) {
-  try { window.sessionStorage.setItem(TOKEN_KEY, value); } catch { /* private mode: keep in memory only */ }
 }
 
 function Steps({ run }) {
@@ -57,7 +49,7 @@ function GitHubInfo({ github }) {
         {github.draft && <span className="text-muted"> (draft)</span>}</div>
       <div><div className="text-muted">State</div>
         <span className="mono">{github.merged ? 'merged' : github.pr_state}</span>
-        {github.merged && <span className="text-muted"> · content {github.merged_content_matches ? 'matches' : 'DIFFERS'}</span>}</div>
+        {mergedContentLabel(github) && <span className="text-muted"> · {mergedContentLabel(github)}</span>}</div>
       <div><div className="text-muted">Branch</div><span className="mono" style={{ wordBreak: 'break-all' }}>{github.branch}</span></div>
       {ciInfo(github) && (
         <div style={{ gridColumn: '1 / -1' }}>
@@ -163,7 +155,7 @@ export default function RemediationPanel({ incidentId, refreshKey, onChange }) {
 
   if (!view) return error ? <div className="card mb-16"><p className="text-sm" style={{ color: 'var(--error)' }}>{error}</p></div> : null;
   const { run, proposal, config } = view;
-  const stageInfo = run ? RUN_STAGE_INFO[run.stage] || { label: run.stage, color: 'var(--text-secondary)' } : null;
+  const stageInfo = runStageInfo(run);
   const needsToken = view.approver_auth === 'token';
   const values = proposal?.proposed_values;
 
@@ -188,6 +180,17 @@ export default function RemediationPanel({ incidentId, refreshKey, onChange }) {
         </div>
       )}
 
+      {failureInfo(run) && (() => {
+        const f = failureInfo(run);
+        return (
+          <div style={{ ...BOX, marginTop: 12, borderLeft: '3px solid var(--error)' }}>
+            <div className="text-sm" style={{ fontWeight: 600, color: 'var(--error)' }}>Failed at {f.stepLabel}: {f.code}</div>
+            <p className="text-sm text-muted" style={{ marginTop: 4 }}>{f.text}</p>
+            {f.detail && <p className="mono text-muted" style={{ fontSize: 11, marginTop: 4 }}>{f.detail}</p>}
+          </div>
+        );
+      })()}
+
       {(view.can_decide || (run && !run.final) || view.can_close) && needsToken && (
         <Section label="Approver token">
           <input type="password" className="input" value={token} placeholder="token from APPROVER_TOKENS"
@@ -207,7 +210,7 @@ export default function RemediationPanel({ incidentId, refreshKey, onChange }) {
             onChange={(e) => setReason(e.target.value)} style={{ width: '100%', marginTop: 8 }} />
           <div className="flex" style={{ gap: 8, marginTop: 8 }}>
             <button className="btn btn-success" disabled={busy}
-              onClick={() => act(() => api.approveRemediation(incidentId, proposal.id, reason, token))}>✓ Approve remediation</button>
+              onClick={() => act(() => api.approveRemediation(incidentId, proposal.id, reason, token, proposal.diff_sha256))}>✓ Approve remediation</button>
             <button className="btn btn-outline" disabled={busy || !reason.trim()}
               onClick={() => act(() => api.rejectRemediation(incidentId, proposal.id, reason, token))}>✕ Reject</button>
           </div>

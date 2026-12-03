@@ -3,6 +3,7 @@ import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import { useEffect, useState } from 'react';
 import { api } from '../lib/api';
+import { readToken } from '../lib/approverToken';
 
 const NAV = [
   { href: '/incidents', icon: '⚡', label: 'Incidents' },
@@ -66,7 +67,8 @@ function TargetHealthPill() {
   }, []);
 
   if (!health) return null;
-  const cls = health === 'HEALTHY' ? 'live' : health === 'DOWN' ? 'open' : 'disconnected';
+  // DEGRADED: alive but not ready (e.g. CPU-starved), as Prometheus measured it; DOWN: no process answers.
+  const cls = health === 'HEALTHY' ? 'live' : health === 'DOWN' ? 'open' : health === 'DEGRADED' ? 'half-open' : 'disconnected';
   return <span className={`status-pill ${cls}`}>Target: {health}</span>;
 }
 
@@ -184,8 +186,22 @@ export default function AppShell({ children }) {
   }, []);
 
   const handleModeChange = async (newMode) => {
+    let reason = newMode === 'DISABLED' ? 'Manual kill switch from dashboard' : 'Switched to SHADOW from the dashboard';
+    if (newMode === 'ACTIVE') {
+      // ACTIVE is never one click away: confirm, and give a reason (the API refuses ACTIVE without one).
+      const ok = window.confirm(
+        'Switch AutoFixOps to ACTIVE?\n\nACTIVE enables automatic actions for every incident. Remediation ' +
+        'deployments still need an explicit per-run authorization. The change is recorded with your reason.');
+      if (!ok) return;
+      reason = (window.prompt('Reason for switching to ACTIVE (required, recorded):') || '').trim();
+      if (!reason) {
+        alert('Mode not changed: a reason is required to switch to ACTIVE.');
+        return;
+      }
+    }
+    const token = readToken();   // the approver token kept for this tab (lib/approverToken)
     try {
-      await api.setSystemMode(newMode, newMode === 'DISABLED' ? 'Manual kill switch from dashboard' : '');
+      await api.setSystemMode(newMode, reason, token);
       // Force re-render by reloading status
       window.location.reload();
     } catch (e) {

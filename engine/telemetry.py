@@ -63,6 +63,7 @@ def telemetry_queries(labels: Dict, namespace_default: str = "autofixops",
             "memory": f"max_over_time(process_resident_memory_bytes{{{sel}}}[{WINDOW}])",
             "cpu": f"max_over_time(rate(process_cpu_seconds_total{{{sel}}}[1m])[{WINDOW}:15s])",
             "memory_growth": f"deriv(process_resident_memory_bytes{{{sel}}}[{GROWTH_WINDOW}])",
+            "uptime": f"time() - process_start_time_seconds{{{sel}}}",
         }
     return queries
 
@@ -78,13 +79,49 @@ def collect_telemetry(fetch: Callable[[str], List], labels: Dict,
     """
     queries = telemetry_queries(labels, namespace_default, job)
     for source, q in queries.items():
+        uptime = _uptime(fetch(q["uptime"]) or []) if "uptime" in q else None
+        q = since_restart(q, uptime)
         memory, cpu = fetch(q["memory"]) or [], fetch(q["cpu"]) or []
         if memory or cpu:
             return {"source": source, "metrics": {"memory": memory, "cpu": cpu},
                     "memory_growth_mib_per_min": _growth(fetch(q["memory_growth"]) or []),
+                    "process_uptime_s": uptime,
                     "queries": q, "units": {"memory": "bytes", "cpu": "cores"}}
     return {"source": None, "metrics": {"memory": [], "cpu": []}, "memory_growth_mib_per_min": None,
             "queries": queries, "units": {"memory": "bytes", "cpu": "cores"}}
+
+
+MIN_UPTIME_S = 45        # below this there are too few samples of the new process to measure anything
+RESTART_MARGIN_S = 20    # keep clear of the last samples of the previous process
+
+
+def _uptime(result) -> Optional[float]:
+    """Seconds since the youngest scraped process started, or None without data."""
+    values = []
+    for series in result:
+        try:
+            values.append(float(series["value"][1]))
+        except (KeyError, IndexError, TypeError, ValueError):
+            continue
+    values = [v for v in values if v == v and v >= 0]
+    return round(min(values), 1) if values else None
+
+
+def since_restart(q: Dict[str, str], uptime: Optional[float]) -> Dict[str, str]:
+    """Memory peak and slope of the process that is running now. When it started inside the usual
+    windows, readings of the previous process would be mixed in: a pod replaced a few minutes ago
+    (a new fault injected after a fixed one, a rollout) made a growing leak look like falling memory
+    and reported the old pod's peak (3 Dec 2026, incident 165666f7). The windows are shortened to the
+    life of the current process; with no uptime, or a process too young to measure, nothing changes."""
+    if uptime is None or uptime < MIN_UPTIME_S:
+        return q
+    span = int(uptime - RESTART_MARGIN_S)
+    out = dict(q)
+    for key, window in (("memory", WINDOW), ("memory_growth", GROWTH_WINDOW)):
+        seconds = int(window[:-1]) * 60
+        if key in out and span < seconds:
+            out[key] = out[key].replace(f"[{window}]", f"[{span}s]")
+    return out
 
 
 def _growth(result) -> Optional[float]:

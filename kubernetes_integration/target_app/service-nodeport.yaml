@@ -12,6 +12,14 @@ metadata:
     system: autofixops
 spec:
   type: NodePort
+  # Prometheus scrapes the pod through this Service. Without this, a pod that fails its readiness
+  # probe (the CPU Spike: alive, but too far behind to take traffic) is removed from the Service, its
+  # scrape fails and every metric (CPU at the limit, work backlog) disappears; only `up == 0`
+  # remains and TargetAppDown reports a running pod as "completely unreachable". With not-ready pods
+  # kept, readiness is still what Kubernetes, the Deployment and /ready report, Prometheus keeps
+  # measuring the degradation (HighCPUUsage, TargetAppCPUStarved), and up == 0 means that no
+  # process answers at all (crash loop, no pod). Nothing routes user traffic here.
+  publishNotReadyAddresses: true
   selector:
     app: target-app
     system: autofixops

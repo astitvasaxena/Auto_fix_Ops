@@ -34,6 +34,10 @@ scrape_configs:
     scrape_interval: 15s
     scrape_timeout: 10s
     metrics_path: /metrics
+    # The Kubernetes demo target is discovered from targets/active/*.json, which names the kind node
+    # by its Docker DNS name (desktop-control-plane:30081). Prometheus is on the same "kind" network,
+    # so this keeps working when a reboot gives the node a different IP. targets/target_app.json (an
+    # IP address written by scripts/k8s_demo.py) is not read by this job.
     file_sd_configs:
-      - files: ['/etc/prometheus/targets/*.json']
+      - files: ['/etc/prometheus/targets/active/*.json']
         refresh_interval: 15s

@@ -51,7 +51,9 @@ No lint config exists for Python or the dashboard.
 
 **Real-time events (`api/events.py`)** — Celery workers call `emit_sync(...)`, which publishes to Redis PubSub channel `autofixops_events`; the API bridges that to the `/api/v1/events/ws` WebSocket consumed by the dashboard.
 
-**Chaos** — `POST /api/v1/chaos/inject` hits the target app to trigger faults and creates an incident directly (doesn't wait for Alertmanager).
+**Chaos** — `POST /api/v1/chaos/kubernetes` sets a real, expiring fault on the Kubernetes target and never creates an incident (Prometheus/Alertmanager must detect it). The legacy `POST /api/v1/chaos/inject` hits the local target app and creates an incident directly for memory_leak/crash_loop; for cpu_spike it creates none.
+
+**Demo baseline restore (`engine/demo_baseline.py`, Celery task `restore_demo_baseline`)** — opt-in (`DEMO_BASELINE_RESET=true`). A self-rescheduling 10-minute check, started on `worker_ready`: after `DEMO_BASELINE_RESET_HOURS` (default 2) with no incident or run activity, in ACTIVE mode with no open run and no live chaos fault, it puts the target's memory/CPU limits and feature flag back to the baseline, by a direct commit on `REMEDIATION_BASE_BRANCH` (never the default branch) and a guarded kubectl JSON patch.
 
 ## Dashboard
 

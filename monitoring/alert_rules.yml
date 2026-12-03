@@ -16,6 +16,11 @@ groups:
            - process_resident_memory_bytes{job="autofixops-target"} offset 2m)
           > 50000000
         for: 15s
+        # keep_firing_for: right after a pod restart the "2 minutes ago" reading can be missing for one
+        # evaluation, which resolved the alert for 30 s and opened a second incident for the same leak
+        # (3 Dec 2026, incidents 8bfd1139 and 6e531e1f). After a real fix it resolves 2 minutes later
+        # (recovery_verifier allows for this).
+        keep_firing_for: 2m
         labels:
           severity: critical
           namespace: autofixops
@@ -60,11 +65,17 @@ groups:
       # (exported by the target as target_app_cpu_limit_cores from its cgroup)
       # for a minute: it is pinned at its limit and throttled. Without a CPU
       # limit metric (the local Windows process) it does not fire.
+      # keep_firing_for: a process pinned at its limit measures 0.88-0.97 of it, so the
+      # ratio can dip under 0.9 for a minute while the fault goes on (incident 28a78b85).
+      # The alert stays firing through such a dip instead of resolving and firing again,
+      # which the API would rightly treat as a new outage (a duplicate incident). After a
+      # real recovery it resolves 2 minutes later (recovery_verifier allows for this).
       - alert: HighCPUUsage
         expr: >
           rate(process_cpu_seconds_total{job="autofixops-target"}[1m])
             / on(instance) target_app_cpu_limit_cores{job="autofixops-target"} > 0.9
         for: 1m
+        keep_firing_for: 2m
         labels:
           severity: warning
           namespace: autofixops
@@ -76,13 +87,44 @@ groups:
             Container target-app in pod autofixops-target-app is using nearly
             all of its CPU limit and is being throttled.
 
+      # ── CPU starvation: the service is degraded ─────────────
+      # The target's work is waiting for CPU longer than its readiness threshold
+      # (READY_MAX_BACKLOG_S in kubernetes_integration/target_app/app.py, 15 s): /ready
+      # answers 503 and Kubernetes takes the pod out of service, while it is using
+      # nearly all of its CPU limit. Measured by the app itself, never assumed from
+      # an injected fault. Needs the scrape to reach a pod that is not ready
+      # (publishNotReadyAddresses on service-nodeport.yaml); otherwise only
+      # TargetAppDown can fire once the pod leaves service. keep_firing_for: as for
+      # HighCPUUsage, a brief dip of the CPU ratio under 0.9 does not end the alert.
+      - alert: TargetAppCPUStarved
+        expr: >
+          target_app_work_backlog_seconds{job="autofixops-target"} > 15
+          and on(instance)
+          rate(process_cpu_seconds_total{job="autofixops-target"}[1m])
+            / on(instance) target_app_cpu_limit_cores{job="autofixops-target"} > 0.9
+        for: 15s
+        keep_firing_for: 2m
+        labels:
+          severity: critical
+          namespace: autofixops
+          pod: autofixops-target-app
+          container: target-app
+        annotations:
+          summary: "Target app is CPU-starved and out of service (readiness failing)"
+          description: >
+            Container target-app in pod autofixops-target-app is running at its CPU
+            limit and its work is waiting for CPU beyond the readiness threshold, so
+            its readiness probe fails and it is out of service. The process is alive.
+
       # ── CrashLoop Detection (via process restart) ────────────
       # Detects repeated restarts: the process start time changed more than
       # once in the last 5 minutes. One restart (e.g. the rollout of an
       # approved remediation, or a single OOMKill) is not a crash loop.
       # Fast restarts are too quick for the `up==0` approach to catch.
+      # More than two: a chaos reset followed by the next injection restarts the pod twice within
+      # five minutes, which is not a crash loop (false alert and a wrong diagnosis on 1 Dec 2026).
       - alert: TargetAppCrashLoop
-        expr: changes(process_start_time_seconds{job="autofixops-target"}[5m]) > 1
+        expr: changes(process_start_time_seconds{job="autofixops-target"}[5m]) > 2
         for: 0s
         labels:
           severity: critical
@@ -96,7 +138,9 @@ groups:
             This indicates a crash loop or forced restarts.
 
       # ── Target Completely Down ───────────────────────────────
-      # Fires if the scrape target is totally unreachable for 30s.
+      # Fires if the scrape target is totally unreachable for 30s: no process
+      # answers (crash loop, no pod). A pod that is alive but not ready is still
+      # scraped (publishNotReadyAddresses) and reported by TargetAppCPUStarved.
       - alert: TargetAppDown
         expr: up{job="autofixops-target"} == 0
         for: 30s

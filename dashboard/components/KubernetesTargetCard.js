@@ -29,7 +29,7 @@ export default function KubernetesTargetCard({ showChaos = true }) {
   const inject = async (fault) => {
     setBusy(true);
     try {
-      setResult(await api.injectKubernetesChaos(fault, confirm));
+      setResult(await api.injectKubernetesChaos(fault, confirm));   // local-only API: no approver token
       setConfirm('');
     } catch (e) {
       setResult({ error: e.message });

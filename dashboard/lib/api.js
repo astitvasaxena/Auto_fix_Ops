@@ -10,7 +10,9 @@ async function fetchAPI(path, options = {}) {
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `API error ${res.status}`);
+    const error = new Error(err.detail || `API error ${res.status}`);
+    error.status = res.status;   // lets callers tell an auth failure (401) from other errors
+    throw error;
   }
   return res.json();
 }
@@ -23,8 +25,9 @@ export const api = {
   // System
   getStatus: () => fetchAPI('/api/v1/status'),
   getSystemMode: () => fetchAPI('/api/v1/system/mode'),
-  setSystemMode: (mode, reason) => fetchAPI('/api/v1/system/mode', {
-    method: 'POST', body: JSON.stringify({ mode, reason })
+  // Protected like approvals: approver token when APPROVER_TOKENS is set, else local dashboard only.
+  setSystemMode: (mode, reason, token) => fetchAPI('/api/v1/system/mode', {
+    method: 'POST', headers: authHeader(token), body: JSON.stringify({ mode, reason })
   }),
 
   // Config
@@ -51,11 +54,13 @@ export const api = {
   }),
 
   // Stages 3-4: human approval of a validated proposal -> GitHub PR -> controlled deployment ->
-  // recovery verification. The browser sends only the proposal id it reviewed (and a reason);
-  // the server re-checks everything. `token` is the optional approver token (APPROVER_TOKENS).
+  // recovery verification. The browser sends the proposal id it reviewed and the sha256 of the diff it
+  // displayed (and a reason); the server refuses a mismatch and re-checks everything else.
+  // `token` is the optional approver token (APPROVER_TOKENS).
   getRemediation: (id) => fetchAPI(`/api/v1/incidents/${id}/remediation`),
-  approveRemediation: (id, proposalId, reason, token) => fetchAPI(`/api/v1/incidents/${id}/remediation/approve`, {
-    method: 'POST', headers: authHeader(token), body: JSON.stringify({ proposal_id: proposalId, reason: reason || null })
+  approveRemediation: (id, proposalId, reason, token, diffSha256) => fetchAPI(`/api/v1/incidents/${id}/remediation/approve`, {
+    method: 'POST', headers: authHeader(token),
+    body: JSON.stringify({ proposal_id: proposalId, reason: reason || null, ...(diffSha256 ? { diff_sha256: diffSha256 } : {}) })
   }),
   rejectRemediation: (id, proposalId, reason, token) => fetchAPI(`/api/v1/incidents/${id}/remediation/reject`, {
     method: 'POST', headers: authHeader(token), body: JSON.stringify({ proposal_id: proposalId, reason })
@@ -69,8 +74,10 @@ export const api = {
 
   // Kubernetes target health (read-only) and crash-loop chaos (opt-in, never creates an incident)
   getKubernetesTarget: () => fetchAPI('/api/v1/target/kubernetes'),
-  injectKubernetesChaos: (fault, confirmation, token) => fetchAPI('/api/v1/chaos/kubernetes', {
-    method: 'POST', headers: authHeader(token), body: JSON.stringify({ fault, confirmation })
+  // Local-machine-only on the API (loopback client, local Host, dashboard Origin, JSON, typed CONFIRM):
+  // no approver token is sent for chaos.
+  injectKubernetesChaos: (fault, confirmation) => fetchAPI('/api/v1/chaos/kubernetes', {
+    method: 'POST', body: JSON.stringify({ fault, confirmation })
   }),
 
   // Metrics

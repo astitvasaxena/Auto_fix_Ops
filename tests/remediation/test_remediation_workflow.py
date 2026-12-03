@@ -33,6 +33,10 @@ from engine import patch_proposer as pp
 from engine import remediation_workflow as wf
 from engine.patch_safety import git_blob_sha
 
+# The developer's .env (loaded by api.database) may configure real APPROVER_TOKENS. These tests model the
+# "no tokens configured" local mode unless a test sets its own token, so drop it from this process only.
+os.environ.pop("APPROVER_TOKENS", None)
+
 ENV = {
     "SHADOW_MODE": "false", "REMEDIATION_REQUIRE_PR": "true", "DEPLOY_MODE": "kubectl",
     "DEPLOY_KUBE_CONTEXT": "docker-desktop", "DEPLOY_ALLOWED_TARGETS": "autofixops/autofixops-target-app",
@@ -104,7 +108,7 @@ class FakeGitHub:
         files = dict(self.branches[pr["head_ref"]])
         if content is not None:
             files[base.REL] = content
-        pr.update(state="closed", merged=True, merge_commit_sha=self._commit("main", files))
+        pr.update(state="closed", merged=True, merge_commit_sha=self._commit(pr["base_ref"], files))
 
 
 class FakeKube:
@@ -205,13 +209,15 @@ class Clock:
 class World:
     """One VALIDATED proposal plus fakes wired into wf.Deps."""
 
-    def __init__(self, env=None, github=True, kube=None, prom=None, health=200):
+    def __init__(self, env=None, github=True, kube=None, prom=None, health=200, mode="ACTIVE"):
         self.SF = base._factory()
         self.incident_id = base._add_incident(self.SF, report=base._report(confidence=0.9),
                                               raw_payload={"labels": {"alertname": "HighMemoryUsage",
                                                                       "namespace": "autofixops"}})
         db = self.SF()
         db.query(Incident).filter(Incident.id == self.incident_id).update({"alert_name": "HighMemoryUsage"})
+        if mode is not None:   # explicit: a missing mode row now means SHADOW (fail closed)
+            db.merge(SystemConfig(id="global", system_mode=SystemMode(mode)))
         db.commit()
         db.close()
         with base.temp_repo() as root:
@@ -251,11 +257,27 @@ class World:
         finally:
             db.close()
 
+    def deploy_request(self, run_id):
+        """The exact values an approver must name to authorize the run's deployment (from the API view)."""
+        db = self.SF()
+        try:
+            view = wf.remediation_view(db, self.incident_id, env=self.env)
+        finally:
+            db.close()
+        assert view["deploy_request"] is not None and view["deploy_request"]["run_id"] == str(run_id), view["run"]
+        return dict(view["deploy_request"])
+
+    def authorize(self, run_id, actor=ACTOR, reason="deploy the approved change", **override):
+        """Explicit per-run deployment authorization (what POST /remediation/deploy records)."""
+        request = {**self.deploy_request(run_id), **override}
+        return wf.authorize_deploy(self.SF, self.incident_id, request, actor, reason, now=self.clock(), env=self.env)
+
     def to_verifying(self):
         run, _ = self.approve()
         self.advance(run["id"])                     # PR opened
         self.github.merge(1)
-        self.advance(run["id"])                     # merge seen -> READY_TO_DEPLOY
+        self.advance(run["id"])                     # merge seen -> READY_TO_DEPLOY (waits for authorization)
+        self.authorize(run["id"])                   # explicit per-run deployment authorization
         view = self.advance(run["id"])              # deploy -> VERIFYING
         assert view["stage"] == wf.VERIFYING, view
         return run["id"]
@@ -282,10 +304,16 @@ def test_full_flow_pr_deploy_verify_resolved():
 
     assert w.advance(run["id"])["stage"] == wf.PR_OPEN      # not merged yet: wait
     w.github.merge(1)
-    assert w.advance(run["id"])["stage"] == wf.READY_TO_DEPLOY
+    w.scheduled.clear()
+    view = w.advance(run["id"])
+    # ACTIVE mode, approved in ACTIVE: the merge schedules the deployment (no separate authorization).
+    assert view["stage"] == wf.READY_TO_DEPLOY and view["blocked_code"] is None and w.scheduled == [0], view
+    assert w.kube.argvs == []
 
     view = w.advance(run["id"])
     assert view["stage"] == wf.VERIFYING, view
+    assert any(e["event"] == "DEPLOY_AUTOMATIC" for e in view["audit_log"])
+    assert view["deployment"]["authorization_id"] is None and view["deployment"]["system_mode"] == "ACTIVE"
     assert w.kube.memory == w.new_value
     assert len(w.kube.applied) == 1
     dry = [a for a in w.kube.argvs if "--dry-run=server" in a]
@@ -392,6 +420,7 @@ def test_rollout_failure_rolls_back():
     w.advance(run["id"])
     w.github.merge(1)
     w.advance(run["id"])
+    w.authorize(run["id"])
     view = w.advance(run["id"])
     assert view["stage"] == wf.ROLLBACK_FAILED or view["stage"] == wf.ROLLED_BACK
     # the fake's rollout keeps failing, so the rollback rollout also fails: reported, never hidden
@@ -406,6 +435,7 @@ def test_drift_is_refused_without_any_change():
     w.advance(run["id"])
     w.github.merge(1)
     w.advance(run["id"])
+    w.authorize(run["id"])
     view = w.advance(run["id"])
     assert view["stage"] == wf.FAILED and view["deployment"]["error"] == "DRIFT_DETECTED"
     assert w.kube.applied == [] and w.kube.memory == "110Mi"
@@ -428,6 +458,7 @@ def test_change_between_read_and_patch_is_refused_by_the_server():
     w.advance(run["id"])
     w.github.merge(1)
     w.advance(run["id"])
+    w.authorize(run["id"])
     view = w.advance(run["id"])
     assert view["stage"] == wf.FAILED, view["stage"]
     assert w.kube.memory == "300Mi" and w.kube.applied == []    # the other change was not overwritten
@@ -525,24 +556,31 @@ def test_blocked_steps_change_nothing_and_can_resume():
 
     w.env["REMEDIATION_REQUIRE_PR"] = "false"
     w.env["DEPLOY_MODE"] = "disabled"
+    w.scheduled.clear()
     view = w.advance(run["id"])
     assert view["stage"] == wf.READY_TO_DEPLOY and view["github"]["mode"] == "skipped"
+    assert view["blocked_code"] == "DEPLOY_AUTHORIZATION_REQUIRED" and w.scheduled == []   # PR skipped: no auto deploy
+    assert w.advance(run["id"])["blocked_code"] == "DEPLOY_AUTHORIZATION_REQUIRED" and w.kube.argvs == []
+    assert w.deploy_request(run["id"])["merge_commit_sha"] is None                  # no PR: no merge commit to bind
+    w.authorize(run["id"])
     view = w.advance(run["id"])
     assert view["stage"] == wf.READY_TO_DEPLOY and view["blocked_code"] == "DEPLOY_DISABLED" and w.kube.argvs == []
 
     w.env.update(DEPLOY_MODE="kubectl", DEPLOY_ALLOWED_TARGETS="autofixops/other-app")
     assert w.advance(run["id"])["blocked_code"] == "TARGET_NOT_ALLOWLISTED" and w.kube.argvs == []
+    # Refusals before any change leave the explicit authorization pending (single use, expiring).
+    # Shadow never deploys automatically; an explicitly authorized deployment proceeds and is recorded as such.
     w.env.update(DEPLOY_ALLOWED_TARGETS=ENV["DEPLOY_ALLOWED_TARGETS"], SHADOW_MODE="true")
-    assert w.advance(run["id"])["blocked_code"] == "SHADOW_MODE" and w.kube.argvs == []
-    w.env["SHADOW_MODE"] = "false"
     view = w.advance(run["id"])
     assert view["stage"] == wf.VERIFYING and w.kube.memory == w.new_value
+    assert view["deployment"]["shadow"] is True and view["deploy_authorization"]["status"] == "used"
     assert w.incident().status == IncidentStatus.REMEDIATING
     for _ in range(3):
         w.clock.tick(10); w.advance(run["id"])
     w.clock.tick(10); view = w.advance(run["id"])
     assert view["stage"] == wf.RESOLVED and w.incident().status == IncidentStatus.RESOLVED
-    print("✅ PASS: no GitHub / deploy disabled / not allowlisted / shadow → blocked, nothing changed; resumes later")
+    print("✅ PASS: no GitHub / no authorization / deploy disabled / not allowlisted → blocked, nothing changed; "
+          "an explicitly authorized deployment resumes (also in shadow)")
 
 
 def test_kill_switch_refuses_approval_and_blocks_steps():
@@ -728,11 +766,13 @@ def test_api_local_mode_refuses_dns_rebinding():
 
 # ─── Failure handling found by the independent review ───
 
-def _ready_to_deploy(w):
+def _ready_to_deploy(w, authorize=True):
     run, _ = w.approve()
     w.advance(run["id"])
     w.github.merge(1)
     assert w.advance(run["id"])["stage"] == wf.READY_TO_DEPLOY
+    if authorize:
+        w.authorize(run["id"])
     return run["id"]
 
 
@@ -754,16 +794,16 @@ def test_crash_during_rollout_is_reconciled_and_rolled_back():
 
 def test_run_left_in_deploying_is_recovered():
     w = World()
-    run_id = _ready_to_deploy(w)
+    run_id = _ready_to_deploy(w, authorize=False)
     db = w.SF()
     db.query(RemediationRun).update({"stage": wf.DEPLOYING, "deploy_lock": True})   # worker died mid-deploy
     db.commit()
     db.close()
-    view = w.advance(run_id)                               # live value unchanged -> safe to retry
+    view = w.advance(run_id)                               # live value unchanged -> back to READY_TO_DEPLOY
     assert view["stage"] == wf.READY_TO_DEPLOY and view["blocked_code"] == "DEPLOY_INTERRUPTED"
     assert w.runs()[0].deploy_lock is None
-    assert w.advance(run_id)["stage"] == wf.VERIFYING
-    print("✅ PASS: a run stuck in DEPLOYING is reconciled instead of staying stuck")
+    assert w.advance(run_id)["stage"] == wf.VERIFYING      # ACTIVE, approved in ACTIVE: retried automatically
+    print("✅ PASS: a run stuck in DEPLOYING is reconciled; deploying again needs an explicit authorization")
 
 
 def test_patch_applied_despite_client_error_is_rolled_back():
@@ -948,6 +988,7 @@ def test_escalated_incident_can_be_closed_by_a_human():
     w.advance(run["id"])
     w.github.merge(1)
     w.advance(run["id"])
+    w.authorize(run["id"])
     view = w.advance(run["id"])
     assert view["final"] and w.incident().status == IncidentStatus.ESCALATED
     wf.close_incident(w.SF, w.incident_id, ACTOR, "fixed the image by hand")
@@ -978,6 +1019,127 @@ def test_proposal_changed_after_approval_blocks_every_step():
     view = w.advance(run["id"])
     assert view["blocked_code"] == "PROPOSAL_CHANGED" and w.github.prs == []
     print("✅ PASS: a proposal altered after approval blocks the run before any PR or deployment")
+
+
+# ─── Configurable PR base branch (REMEDIATION_BASE_BRANCH) ───
+
+DEMO_BASE = "demo/crashloop-base"
+
+
+def _world_with_demo_base(**kw):
+    w = World(env={"REMEDIATION_BASE_BRANCH": DEMO_BASE}, **kw)
+    w.github.heads[DEMO_BASE] = "c0"                                   # created from main's commit
+    w.github.branches[DEMO_BASE] = dict(w.github.commits["c0"])
+    return w
+
+
+def test_pr_and_revert_pr_target_the_configured_base_branch_never_main():
+    w = _world_with_demo_base(prom=FakeProm(firing=True))             # verification will fail -> revert PR
+    run, _ = w.approve()
+    view = w.advance(run["id"])
+    assert view["stage"] == wf.PR_OPEN, view
+    assert w.github.prs[0]["base_ref"] == DEMO_BASE and view["github"]["base_branch"] == DEMO_BASE
+    assert view["github"]["base_commit_sha"] == "c0"
+    w.github.merge(1)
+    assert w.github.heads["main"] == "c0" and w.github.heads[DEMO_BASE] != "c0"   # merged into the demo branch only
+    w.advance(run["id"])
+    w.authorize(run["id"])
+    view = w.advance(run["id"])
+    assert view["stage"] == wf.VERIFYING, view["stage"]
+    view = _verify_until_final(w, run["id"])
+    assert view["stage"] == wf.ROLLED_BACK and view["rollback"]["git_revert"]["created"], view["rollback"]
+    revert = w.github.prs[1]
+    assert revert["head_ref"].startswith("autofixops/revert-") and revert["base_ref"] == DEMO_BASE
+    assert w.github.branches[revert["head_ref"]][base.REL] == base.MANIFEST_LF.encode()
+    assert w.github.heads["main"] == "c0" and w.github.branches["main"][base.REL] == base.MANIFEST_LF.encode()
+    assert {p["base_ref"] for p in w.github.prs} == {DEMO_BASE}
+    print("✅ PASS: REMEDIATION_BASE_BRANCH → remediation PR and revert PR both target it; main untouched")
+
+
+def test_default_branch_is_used_when_no_base_branch_is_configured():
+    w = World()
+    run, _ = w.approve()
+    view = w.advance(run["id"])
+    assert w.github.prs[0]["base_ref"] == "main" and view["github"]["base_branch"] == "main"
+    assert wf.config_summary({})["base_branch"] == "(repository default branch)"
+    assert wf.config_summary({"REMEDIATION_BASE_BRANCH": DEMO_BASE})["base_branch"] == DEMO_BASE
+    print("✅ PASS: without REMEDIATION_BASE_BRANCH the repository default branch is the base (unchanged behaviour)")
+
+
+def test_missing_or_invalid_base_branch_blocks_without_any_change():
+    w = World(env={"REMEDIATION_BASE_BRANCH": DEMO_BASE})            # branch not created
+    run, _ = w.approve()
+    view = w.advance(run["id"])
+    assert view["stage"] == wf.APPROVED and view["blocked_code"] == "BASE_BRANCH_MISSING", view
+    assert w.github.prs == [] and w.github.calls == []                # no branch, commit or PR anywhere
+    w.github.heads[DEMO_BASE], w.github.branches[DEMO_BASE] = "c0", dict(w.github.commits["c0"])
+    view = w.advance(run["id"])                                       # created later: the run resumes
+    assert view["stage"] == wf.PR_OPEN and w.github.prs[0]["base_ref"] == DEMO_BASE
+
+    for bad in ("../main", "-x", "a b", "/main", "x.lock", "a//b", "main/"):
+        w2 = World(env={"REMEDIATION_BASE_BRANCH": bad})
+        run2, _ = w2.approve()
+        view = w2.advance(run2["id"])
+        assert view["blocked_code"] == "BASE_BRANCH_INVALID" and w2.github.prs == [] and w2.github.calls == [], bad
+        assert wf.config_summary({"REMEDIATION_BASE_BRANCH": bad})["base_branch_problem"].startswith("BASE_BRANCH_INVALID")
+    print("✅ PASS: a missing or malformed base branch blocks the PR step and changes nothing on GitHub")
+
+
+def test_manifest_is_compared_against_the_configured_base_branch():
+    w = _world_with_demo_base()
+    w.github._commit(DEMO_BASE, {base.REL: b"kind: Changed\n"})       # the demo branch drifted; main did not
+    run, _ = w.approve()
+    view = w.advance(run["id"])
+    assert view["stage"] == wf.FAILED and w.github.prs == []
+    assert any(e.get("code") == "BASE_CHANGED" for e in view["audit_log"])
+    print("✅ PASS: BASE_CHANGED is checked against the configured base branch, not main")
+
+
+def test_legacy_remediation_engine_uses_the_configured_base_branch():
+    from engine.patch_generator import PatchGenerator
+    from engine.remediation import RemediationEngine
+
+    class Obj:
+        def __init__(self, **kw):
+            self.__dict__.update(kw)
+
+    class LegacyRepo:
+        default_branch = "main"
+
+        def __init__(self):
+            self.refs, self.pulls, self.reads = [], [], []
+
+        def get_contents(self, path, ref):
+            self.reads.append(ref)
+            return Obj(decoded_content=base.MANIFEST_LF.encode(), sha="blob0")
+
+        def get_branch(self, name):
+            return Obj(commit=Obj(sha=f"head-of-{name}"))
+
+        def create_git_ref(self, ref, sha):
+            self.refs.append((ref, sha))
+
+        def update_file(self, **kw):
+            return {"commit": Obj(sha="c1")}
+
+        def create_pull(self, **kw):
+            self.pulls.append(kw)
+            return Obj(number=len(self.pulls), html_url=f"https://github.test/pr/{len(self.pulls)}")
+
+    repo = LegacyRepo()
+    engine = RemediationEngine.__new__(RemediationEngine)
+    engine.github, engine.github_repo = Obj(get_repo=lambda name: repo), "o/r"
+    engine.manifest_path, engine.shadow_mode, engine.patch_generator = base.REL, False, PatchGenerator()
+    os.environ["REMEDIATION_BASE_BRANCH"] = DEMO_BASE
+    try:
+        engine._execute_real_pr("12345678-aaaa", {"type": "INCREASE_MEMORY_LIMIT", "patch_value": "125Mi"},
+                                {"root_cause_classification": "HIGH_MEMORY", "confidence": 0.9}, "summary")
+        engine.execute_rollback("12345678-aaaa", {"memory_limit": "100Mi"})
+    finally:
+        del os.environ["REMEDIATION_BASE_BRANCH"]
+    assert [p["base"] for p in repo.pulls] == [DEMO_BASE, DEMO_BASE], repo.pulls
+    assert set(repo.reads) == {DEMO_BASE} and all(sha == f"head-of-{DEMO_BASE}" for _, sha in repo.refs)
+    print("✅ PASS: the legacy escalation path's PR and rollback PR also target REMEDIATION_BASE_BRANCH")
 
 
 if __name__ == "__main__":

@@ -2,7 +2,7 @@
 import { useEffect, useState } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import { api } from '../../../lib/api';
-import { formatConfidence } from '../../../lib/remediation.mjs';
+import { actionCorrection, classificationCorrection, formatConfidence } from '../../../lib/remediation.mjs';
 import AIRemediationPanel from '../../../components/AIRemediationPanel';
 import RemediationPanel from '../../../components/RemediationPanel';
 import PipelineFlow from '../../../components/PipelineFlow';
@@ -69,6 +69,8 @@ function AIReportSection({ label, hint, children }) {
 
 function AIReportCard({ report }) {
   const action = report.proposed_action || {};
+  const correction = actionCorrection(report);
+  const reclassified = classificationCorrection(report);
   const risk = report.risk_impact || {};
   const runbooks = report.retrieved_runbook_evidence || [];
   const confidence = report.confidence ?? 0;
@@ -90,6 +92,9 @@ function AIReportCard({ report }) {
         <div>
           <div style={SECTION_LABEL}>Incident Type</div>
           <span className="mono" style={{ fontSize: 16, fontWeight: 700 }}>{report.incident_type || '—'}</span>
+          {reclassified && (
+            <p className="text-sm" style={{ color: 'var(--info)', marginTop: 4 }}>⚙ {reclassified.text}</p>
+          )}
         </div>
         <div>
           <div style={{ display: 'flex', justifyContent: 'space-between', ...SECTION_LABEL }}>
@@ -181,6 +186,9 @@ function AIReportCard({ report }) {
           </div>
           {action.target && <div className="text-sm text-muted" style={{ marginTop: 4 }}>Target: <span className="mono">{action.target}</span></div>}
           {action.rationale && <p className="text-sm" style={{ color: 'var(--text-secondary)', marginTop: 4 }}>{action.rationale}</p>}
+          {correction && (
+            <p className="text-sm" style={{ color: 'var(--info)', marginTop: 6 }}>⚙ {correction.text}</p>
+          )}
         </div>
       </AIReportSection>
     </div>

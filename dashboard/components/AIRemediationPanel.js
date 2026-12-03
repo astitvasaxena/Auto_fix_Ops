@@ -7,7 +7,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../lib/api';
 import {
   GENERATION_STEPS, MODE_INFO, STATUS_INFO, THRESHOLD, autoStartKey, canRetry, canShowDiff, canStartManually, diffLines,
-  evidenceView, formatConfidence, isInProgress, needsApproval, reasonText, shouldAutoStart, stepIndex,
+  actionCorrection, evidenceView, formatConfidence, isInProgress, needsApproval, reasonText, shouldAutoStart, stepIndex,
 } from '../lib/remediation.mjs';
 
 const H3 = { fontSize: 14, color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.5px' };
@@ -99,6 +99,9 @@ function DiagnosisSummary({ report }) {
           <span className="mono" style={{ fontWeight: 700, marginRight: 8 }}>{action.type || '—'}</span>
           {report?.recommended_remediation}
         </p>
+        {actionCorrection(report) && (
+          <p className="text-sm" style={{ color: 'var(--info)', marginTop: 6 }}>⚙ {actionCorrection(report).text}</p>
+        )}
       </Section>
     </>
   );

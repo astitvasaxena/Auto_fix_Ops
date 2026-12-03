@@ -1,0 +1,12 @@
+[
+  {
+    "targets": [
+      "desktop-control-plane:30081"
+    ],
+    "labels": {
+      "environment": "kubernetes",
+      "app": "target-app",
+      "service": "target-app"
+    }
+  }
+]

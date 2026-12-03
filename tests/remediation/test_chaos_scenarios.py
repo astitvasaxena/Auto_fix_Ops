@@ -418,8 +418,10 @@ def test_verification_windows_cover_the_delayed_faults():
     cfg = rv.VerifyConfig(health_url="http://x/health", interval_s=10, stabilization_s=60, timeout_s=300)
     t = lambda resource: dep.Target("autofixops", "autofixops-target-app", "target-app", resource, "a", "b")
     assert rv.windows_for(t("memory"), cfg) == (60, 300)
-    assert rv.windows_for(t("cpu"), cfg) == (180, 330) and rv.windows_for(t("env"), cfg) == (180, 330)
-    print("✅ PASS: CPU-limit and feature-flag fixes are verified for at least 180s (memory keeps the configured 60s)")
+    assert rv.windows_for(t("cpu"), cfg) == (180, 330 + rv.CPU_ALERT_KEEP_FIRING_S) == (180, 450)
+    assert rv.windows_for(t("env"), cfg) == (180, 450)   # the leak alert also has keep_firing_for: 2m
+    print("✅ PASS: CPU-limit and feature-flag fixes are verified for at least 180s (memory keeps the configured 60s); "
+          "a CPU fix also waits out the 2-minute keep_firing_for of its alert")
 
 
 # ─── Stages 3-4, end to end with fakes ───
@@ -548,6 +550,36 @@ def test_cpu_spike_flow_doubles_the_cpu_limit_and_resolves_after_the_longer_wind
     print(f"✅ PASS: CPU spike: approve → PR → CI → merge → 500m→1 → RESOLVED after {elapsed}s (>= 180s)")
 
 
+class KeepFiringProm(ScenarioProm):
+    """ALERTS reports the incident's alert firing for the first `rounds` verification rounds: after a
+    CPU fix ends the starvation, keep_firing_for (2 min) plus a scrape and a rule evaluation."""
+
+    def __init__(self, rounds, **kw):
+        super().__init__(**kw)
+        self.left = rounds
+
+    def __call__(self, query):
+        if query.startswith("ALERTS"):
+            self.queries.append(query)
+            self.left -= 1
+            return [{"metric": {}, "value": [0, "1"]}] if self.left >= 0 else []
+        return super().__call__(query)
+
+
+def test_cpu_fix_is_not_rolled_back_while_its_alert_keeps_firing_after_recovery():
+    # The alert keeps firing for 160 s after the fix (rounds 1-16): stable from 170 s, RESOLVED at 350 s.
+    # With the 330 s timeout from before keep_firing_for, this good fix would have been rolled back.
+    w = _cpu_world(KeepFiringProm(16, cpu=0.66))
+    run_id = w.to_verifying()
+    view, elapsed = _verify(w, run_id)
+    assert view["stage"] == wf.RESOLVED and 170 + 180 <= elapsed < 450, (view["stage"], elapsed)
+    assert view["verification"]["timeout_s"] == 450 and _cpu(w.kube) == "1"
+    first = {c["name"]: c for c in view["verification"]["rounds"][0]["checks"]}
+    assert not first["alert_cleared"]["ok"] and "still firing" in first["alert_cleared"]["detail"]
+    assert w.incident().status == IncidentStatus.RESOLVED
+    print(f"✅ PASS: a CPU fix whose alert keeps firing 160 s after recovery is RESOLVED at {elapsed}s, not rolled back")
+
+
 def test_cpu_spike_flow_rolls_back_when_still_starved():
     w = _cpu_world(ScenarioProm(cpu=0.97))
     run_id = w.to_verifying()
@@ -569,6 +601,503 @@ def test_no_step_is_skipped_for_the_new_remediations():
         assert w.advance(run["id"])["stage"] == wf.READY_TO_DEPLOY and w.kube.applied == []
         assert w.incident().status != IncidentStatus.RESOLVED
     print("✅ PASS: flag and CPU remediations still wait for approval, PR, CI and merge before any deployment")
+
+
+
+# ─── CPU Spike: the degradation is real, measured by Prometheus and reported as it is ───
+
+STARVED_PEAK = 0.4998   # cores: what Prometheus measured for incident 57c58d94 at the 500m limit
+
+
+def _samples(app):
+    return {s.name: s.value for fam in app.ContainerLimitCollector().collect() for s in fam.samples}
+
+
+def test_cpu_spike_puts_real_cpu_demand_on_the_allowlisted_target_only():
+    import json
+
+    cfg = dep.read_config(cl.ENV)
+    target = dep.Target("autofixops", "autofixops-target-app", "target-app", "memory", "0", "0")
+    c = cl.FakeCluster(restarts=0)
+    result = k8s_chaos.inject(cfg, target, "cpu_spike", runner=c, now=1_000_000.0, env={"CHAOS_TTL_MINUTES": "30"})
+    writes = [a[5:] for a in c.argvs if a[5] != "get"]
+    assert [w[:2] for w in writes] == [["patch", "configmap"], ["delete", "pods"]], writes
+    data = json.loads(writes[0][writes[0].index("--patch") + 1])["data"]
+    assert data == {"STARTUP_MEMORY_MB": "0", "LEAK_MB_PER_MIN": "0", "CPU_DEMAND_MILLICORES": "650",
+                    "CHAOS_EXPIRES_AT": str(1_000_000 + 30 * 60)}, data
+    assert result["cpu_demand_millicores"] == 650 and result["cpu_limit"] == "500m"   # 130% of the live limit
+    # The target turns the ConfigMap into a work thread only while the fault has not expired.
+    app = _load_app()
+    keys = ("CPU_DEMAND_MILLICORES", "CHAOS_EXPIRES_AT")
+    saved = {k: os.environ.get(k) for k in keys}
+    try:
+        os.environ.update({"CPU_DEMAND_MILLICORES": "650", "CHAOS_EXPIRES_AT": "1001800"})
+        assert app.chaos_settings(now=1_000_000.0)["cpu_demand_millicores"] == 650
+        assert app.chaos_settings(now=1_001_800.0)["cpu_demand_millicores"] == 0         # expired: no load
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    print("✅ PASS: CPU Spike = 650m of work for the 500m target (ConfigMap + pod restart only), until it expires")
+
+
+def test_cpu_starvation_fails_readiness_and_the_metric_then_recovers_after_expiry():
+    from fastapi import Response
+
+    app = _load_app()
+    saved = app.READY_MAX_BACKLOG_S
+    app.READY_MAX_BACKLOG_S = 0.15              # the live 15 s threshold, scaled down for a 1.5 s run
+    app.work["backlog_s"] = 0.0                 # no work outstanding before the fault starts
+    degraded = None
+    try:
+        assert app.readiness()[0] and _samples(app)["target_app_ready"] == 1
+        expires = time.time() + 1.5
+        worker = threading.Thread(target=app._process_work, args=(900, expires),
+                                  kwargs={"cpu_clock": lambda: time.thread_time() * 0.5}, daemon=True)
+        worker.start()                           # 900m of work, half a core: the backlog grows ~0.4 s/s
+        while worker.is_alive() and degraded is None:
+            time.sleep(0.05)
+            ready, backlog = app.readiness()
+            if not ready:
+                response = Response()
+                body = app.ready(response)
+                degraded = (response.status_code, body["status"], _samples(app)["target_app_ready"], backlog)
+        worker.join(5)
+        assert degraded is not None, "the backlog never crossed the readiness threshold"
+        code, status, metric, backlog = degraded
+        assert (code, status, metric) == (503, "overloaded", 0) and backlog > app.READY_MAX_BACKLOG_S, degraded
+        assert app.health() == {"status": "ok"}                     # liveness is kept: no restart is caused
+        # The fault expired: the work stops, the backlog is cleared and the pod is ready again.
+        response = Response()
+        assert app.ready(response)["status"] == "ready" and response.status_code == 200
+        assert _samples(app)["target_app_ready"] == 1 and _samples(app)["target_app_work_backlog_seconds"] == 0
+    finally:
+        app.READY_MAX_BACKLOG_S = saved
+        app.work["backlog_s"] = 0.0
+    print(f"✅ PASS: starved → backlog {degraded[3]}s > threshold, /ready 503, target_app_ready 0, /health ok; "
+          f"after expiry /ready 200 and target_app_ready 1")
+
+
+def test_cpu_throttling_is_exported_from_the_cgroup():
+    app = _load_app()
+    stat = ("usage_usec 667810000\nuser_usec 660000000\nsystem_usec 7810000\n"
+            "nr_periods 13200\nnr_throttled 12950\nthrottled_usec 655000000\n")
+    assert app.cpu_throttling(stat) == (13200, 12950, 655.0)
+    assert app.cpu_throttling("usage_usec 1\n") is None and app.cpu_throttling(None) is None
+    files = {"/sys/fs/cgroup/memory.max": "419430400", "/sys/fs/cgroup/cpu.max": "50000 100000",
+             "/sys/fs/cgroup/cpu.stat": stat}
+    saved = app._read
+    app._read = files.get
+    try:
+        samples = _samples(app)
+    finally:
+        app._read = saved
+    assert samples["target_app_cpu_limit_cores"] == 0.5 and samples["target_app_memory_limit_bytes"] == 419430400
+    assert samples["target_app_cpu_periods_total"] == 13200
+    assert samples["target_app_cpu_throttled_periods_total"] == 12950
+    assert samples["target_app_cpu_throttled_seconds_total"] == 655.0
+    print("✅ PASS: CPU throttling (cgroup cpu.stat) is exported next to the CPU limit")
+
+
+def test_prometheus_keeps_scraping_a_not_ready_pod_and_alerts_on_cpu_starvation():
+    import re
+
+    import yaml
+
+    from api.main import _ALERT_GROUPS, TARGET_READY_MAX_BACKLOG_S
+    from engine.baseline import CPU_STARVED_SHARE
+
+    svc = yaml.safe_load((REPO_ROOT / "kubernetes_integration/target_app/service-nodeport.yaml").read_text())
+    pod_labels = yaml.safe_load(REAL_MANIFEST)["spec"]["template"]["metadata"]["labels"]
+    assert svc["spec"]["publishNotReadyAddresses"] is True           # a not-ready pod is still scraped
+    assert svc["spec"]["selector"].items() <= pod_labels.items()
+    assert svc["spec"]["ports"][0]["nodePort"] == 30081               # the Prometheus target is unchanged
+    groups = yaml.safe_load((REPO_ROOT / "monitoring/alert_rules.yml").read_text())["groups"]
+    rules = {r["alert"]: r for g in groups for r in g["rules"]}
+    starved = rules["TargetAppCPUStarved"]
+    app = _load_app()
+    threshold = float(re.search(r"target_app_work_backlog_seconds\{[^}]*\}\s*>\s*([\d.]+)", starved["expr"]).group(1))
+    share = float(re.search(r"target_app_cpu_limit_cores\{[^}]*\}\s*>\s*([\d.]+)", starved["expr"]).group(1))
+    assert threshold == app.READY_MAX_BACKLOG_S == TARGET_READY_MAX_BACKLOG_S       # fires exactly when /ready fails
+    assert share == CPU_STARVED_SHARE and starved["for"] == "15s" and starved["labels"]["severity"] == "critical"
+    assert rules["TargetAppDown"]["expr"].strip() == 'up{job="autofixops-target"} == 0'
+    group = next(g for g in _ALERT_GROUPS if "TargetAppDown" in g)
+    assert "TargetAppCPUStarved" in group and "HighCPUUsage" in group           # one outage, one incident
+    verdict = RuleBasedDiagnosisEngine().analyze("TargetAppCPUStarved", {
+        "kubernetes": _starved_evidence(), "metrics": {"cpu": [{"metric": {}, "value": [0, str(STARVED_PEAK)]}]}})
+    assert (verdict["root_cause_classification"], verdict["action"]["type"], verdict["action"]["patch_value"]) == (
+        "CPU_RESOURCE_STARVATION", "INCREASE_CPU_LIMIT", "1"), verdict
+    print("✅ PASS: the not-ready pod stays scraped; TargetAppCPUStarved fires at the /ready threshold")
+
+
+def test_alert_rules_detect_cpu_starvation_in_prometheus():
+    """Evaluates monitoring/alert_rules.yml with Prometheus' own engine (promtool) when it is installed.
+    The same file runs with the prom/prometheus image: promtool test rules promtool_alert_rules.test.yml"""
+    import shutil
+    import subprocess
+
+    tool = shutil.which("promtool")
+    if tool is None:
+        print("⏭ SKIP: promtool not installed (run tests/remediation/promtool_alert_rules.test.yml with it)")
+        return
+    out = subprocess.run([tool, "test", "rules", str(HERE / "promtool_alert_rules.test.yml")],
+                         capture_output=True, text=True, timeout=120)
+    assert out.returncode == 0, out.stdout + out.stderr
+    print("✅ PASS: promtool: CPU starvation fires TargetAppCPUStarved, not TargetAppDown; recovery clears it")
+
+
+def test_target_health_reports_a_starved_pod_as_degraded_not_down():
+    from api.main import target_health_status
+
+    def r(*values):
+        return [{"metric": {"instance": "172.20.0.3:30081"}, "value": [0, str(v)]} for v in values]
+
+    assert target_health_status(r(1), r(1), r(0.0))["status"] == "HEALTHY"
+    assert target_health_status(r(1), r(0), r(323.1))["status"] == "DEGRADED"        # 57c58d94, now scraped
+    assert target_health_status(r(1), [], r(323.1))["status"] == "DEGRADED"           # image without the metric
+    assert target_health_status(r(1), [], r(3.0))["status"] == "HEALTHY"
+    assert target_health_status(r(0), [], [])["status"] == "DOWN"                     # no process answers
+    assert target_health_status([], [], [])["status"] == "UNKNOWN"
+    print("✅ PASS: target health is HEALTHY / DEGRADED (alive, not ready) / DOWN (no process) from measurements")
+
+
+def test_down_target_that_is_cpu_starved_is_classified_as_cpu_starvation():
+    from engine.ai_diagnostics import correct_incident_type
+    from engine.k8s_evidence import prompt_view
+
+    def ctx(peak, evidence):
+        return {"telemetry": {"summary": {"cpu_peak": peak}}, "kubernetes": prompt_view(evidence)}
+
+    data = {"incident_type": "TARGET_APP_DOWN"}
+    fix = correct_incident_type(data, ctx(STARVED_PEAK, _starved_evidence()))
+    assert data["incident_type"] == "HIGH_CPU" and fix["rule"] == "TARGET_DOWN_BUT_CPU_STARVED", fix
+    assert (fix["from"], fix["to"], fix["evidence"]["restart_count"], fix["evidence"]["live_cpu_limit"]) == (
+        "TARGET_APP_DOWN", "HIGH_CPU", 0, "500m")
+    assert "not down" in fix["reason"] and "100% of its 500m limit" in fix["reason"]
+    for name, peak, evidence in (("CPU at 85%", 0.425, _starved_evidence()),
+                                 ("restarted once", STARVED_PEAK, _starved_evidence(restarts=1)),
+                                 ("no readiness failures", STARVED_PEAK, _starved_evidence(readiness_events=())),
+                                 ("no CPU measured", None, _starved_evidence())):
+        data = {"incident_type": "TARGET_APP_DOWN"}
+        assert correct_incident_type(data, ctx(peak, evidence)) is None, name
+        assert data["incident_type"] == "TARGET_APP_DOWN", name
+    data = {"incident_type": "TARGET_APP_DOWN"}                      # an OOM crash loop is still a crash loop
+    assert correct_incident_type(data, ctx(0.1, cl._evidence(restarts=3)))["to"] == "CRASH_LOOP"
+    # The corrected report keeps every CPU-starvation check in the proposer (stricter, never weaker).
+    result, _, SF, _ = base.run_case(report=_down_cpu_report(incident_type="HIGH_CPU", cpu_peak=STARVED_PEAK),
+                                     raw_payload=_raw(_starved_evidence()), llm=base.MenuStubLLM())
+    assert result["status"] == pp.VALIDATED and base._rows(SF)[0].proposed_values["new_value"] == "1", result
+    assert any(f["id"] == "K1" for f in base._rows(SF)[0].evidence["facts_offered"])
+    result, _, _, _ = base.run_case(report=_down_cpu_report(incident_type="HIGH_CPU", cpu_peak=STARVED_PEAK),
+                                    raw_payload=_raw(_starved_evidence(cpu="400m")), llm=base.MenuStubLLM())
+    assert (result["status"], result["reason_code"]) == (pp.NOT_GENERATED, "INSUFFICIENT_EVIDENCE"), result
+    print("✅ PASS: running + not ready + unrestarted + CPU at the limit → HIGH_CPU, with the starvation checks kept")
+
+
+def test_legacy_cpu_spike_never_creates_an_incident_by_itself():
+    import api.main as main
+    from fastapi.testclient import TestClient
+
+    from api.database import get_db
+
+    SF = base._factory()
+
+    def _get_db():
+        db = SF()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    class Healthy:
+        status_code = 200
+
+        def raise_for_status(self):
+            return None
+
+    class FakeAsyncClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def get(self, url, **kw):
+            return Healthy()
+
+    async def no_spin(url):
+        return None
+
+    saved = (main.is_system_disabled, main.httpx.AsyncClient, main._run_blocking_cpu_chaos)
+    main.is_system_disabled, main.httpx.AsyncClient, main._run_blocking_cpu_chaos = (lambda: False), FakeAsyncClient, no_spin
+    main.app.dependency_overrides[get_db] = _get_db
+    main.CHAOS_RATE_LIMIT.clear()
+    try:
+        resp = TestClient(main.app).post("/api/v1/chaos/inject", json={
+            "fault_type": "cpu_spike", "target_url": "http://localhost:8001", "confirmation": "CONFIRM"})
+    finally:
+        main.is_system_disabled, main.httpx.AsyncClient, main._run_blocking_cpu_chaos = saved
+        main.app.dependency_overrides.pop(get_db, None)
+        main.CHAOS_RATE_LIMIT.clear()
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["incident_created"] is False and body["incident_id"] is None, body
+    db = SF()
+    try:
+        assert db.query(Incident).count() == 0
+    finally:
+        db.close()
+    print("✅ PASS: the legacy CPU spike creates no incident; only a Prometheus measurement can")
+
+
+
+# ─── CPU Spike remediation after an earlier remediation was merged into the PR base (incident 57c58d94) ───
+
+DEMO_BASE = "demo/crashloop-base"
+# The Crash Loop remediation (PR #20) doubled the memory limit on the demo base branch; the local checkout
+# (the working tree the proposer used to read) still has the file from before that merge.
+MERGED_BASE = base.MANIFEST_LF.replace('memory: "100Mi"', 'memory: "200Mi"', 1)
+
+
+class PrBaseCpuWorld(ScenarioWorld):
+    """The CPU Spike proposal and Stages 3-4 with REMEDIATION_BASE_BRANCH=demo/crashloop-base, whose manifest
+    already differs from main and from the working tree. use_pr_base=False is the behaviour before the fix."""
+
+    def __init__(self, use_pr_base=True, reader=None, env=None):
+        from engine.github_gateway import pr_base_reader
+
+        assert MERGED_BASE != base.MANIFEST_LF
+        self.SF = base._factory()
+        self.incident_id = base._add_incident(self.SF, report=_down_cpu_report(cpu_peak=STARVED_PEAK),
+                                              raw_payload=_raw(_starved_evidence()))
+        db = self.SF()
+        db.query(Incident).filter(Incident.id == self.incident_id).update({"alert_name": "TargetAppDown"})
+        db.commit()
+        db.close()
+        self.env = {**wft.ENV, "REMEDIATION_BASE_BRANCH": DEMO_BASE, **(env or {})}
+        self.github = wft.FakeGitHub(base.MANIFEST_LF.encode("utf-8"))
+        self.github._commit(DEMO_BASE, {base.REL: MERGED_BASE.encode("utf-8")})
+        self.main_before = dict(self.github.branches["main"])
+        if reader is None and use_pr_base:
+            reader = pr_base_reader(self.github, self.env)
+        self.result = self.propose(reader)
+        self.proposal_id = (uuid.UUID(str(self.result["proposal_id"])) if self.result["status"] == pp.VALIDATED
+                            else None)
+        self.kube, self.prom, self.clock = wft.FakeKube(), ScenarioProm(cpu=STARVED_PEAK), wft.Clock()
+        self.health, self.scheduled = 200, []
+        self.deps = wf.Deps(github=lambda: (self.github, {"configured": True, "repo": "o/r", "missing": []}),
+                            kube_runner=self.kube, http_get=lambda url: self.health, prom_query=self.prom,
+                            schedule=lambda run_id, delay: self.scheduled.append(delay), env=self.env, now=self.clock)
+
+    def propose(self, reader):
+        with base.temp_repo(base.MANIFEST_LF) as root:          # the working tree: the pre-merge file
+            return pp.run_for_incident(self.SF, self.incident_id, root, llm=base.MenuStubLLM().runnable, env={},
+                                       settings=base.FAST, base_reader=reader)
+
+    def writes(self):
+        return [c[0] for c in self.github.calls]
+
+
+def test_proposal_from_the_working_tree_fails_once_the_pr_base_moved_on():
+    """The 57c58d94 failure, reproduced: validated against the working tree, refused at the PR step."""
+    w = PrBaseCpuWorld(use_pr_base=False)
+    row = base._rows(w.SF)[0]
+    assert w.result["status"] == pp.VALIDATED and row.base["source"] == "working_tree"
+    run, _ = w.approve()
+    view = w.advance(run["id"])
+    assert view["stage"] == wf.FAILED and view["blocked_code"] is None, view
+    failure = view["failure"]
+    assert (failure["step"], failure["event"], failure["code"]) == ("pr", "PR_FAILED", "BASE_CHANGED"), failure
+    assert DEMO_BASE in failure["detail"] and "nothing was pushed" in failure["detail"]
+    assert row.base["git_blob_sha"][:12] in failure["detail"]
+    assert w.writes() == [] and w.github.prs == [] and w.github.branches["main"] == w.main_before
+    assert w.incident().status == IncidentStatus.ESCALATED
+    print("✅ PASS: reproduced: working-tree proposal → BASE_CHANGED at the PR step, nothing written, reason shown")
+
+
+def test_cpu_proposal_is_validated_against_the_pr_base_and_its_pr_keeps_the_earlier_merge():
+    from engine.patch_safety import git_blob_sha
+
+    w = PrBaseCpuWorld()
+    assert w.result["status"] == pp.VALIDATED, w.result
+    row = base._rows(w.SF)[0]
+    assert (row.base["source"], row.base["branch"], row.base["commit_sha"]) == ("pr_base", DEMO_BASE,
+                                                                                 w.github.heads[DEMO_BASE])
+    assert row.base["git_blob_sha"] == git_blob_sha(MERGED_BASE.encode()) == row.base["remote_blob_sha"]
+    assert (row.action_type, row.proposed_values["old_value"], row.proposed_values["new_value"]) == (
+        "INCREASE_CPU_LIMIT", "500m", "1")
+    assert row.target_ref["field_path"] == "spec.template.spec.containers[0].resources.limits.cpu"
+    assert row.unified_diff.count("\n-") == 1 and '-            cpu: "500m"' in row.unified_diff
+    assert '+            cpu: "1"' in row.unified_diff
+    assert any(f"PR base branch {DEMO_BASE}" in n for n in row.review_notes)
+    run, _ = w.approve()
+    view = w.advance(run["id"])
+    assert view["stage"] == wf.PR_OPEN and view["failure"] is None and view["blocked_code"] is None, view
+    pr = w.github.prs[0]
+    assert pr["base_ref"] == DEMO_BASE and pr["head_ref"] == f"autofixops/remediation-{str(w.proposal_id)[:8]}"
+    committed = w.github.branches[pr["head_ref"]][base.REL].decode()
+    assert committed == MERGED_BASE.replace(base.CPU_LINE, '            cpu: "1"')     # memory 200Mi is kept
+    assert git_blob_sha(committed.encode()) == row.patched_git_blob_sha
+    assert view["github"]["base_branch"] == DEMO_BASE and view["github"]["base_commit_sha"] == row.base["commit_sha"]
+    assert w.writes() == ["create_branch", "put_file", "create_pr"]
+    assert w.github.branches["main"] == w.main_before                                    # main is never touched
+    print("✅ PASS: validated against demo/crashloop-base → PR there with cpu 500m → 1 and the merged memory kept")
+
+
+def test_unreadable_or_moving_pr_base_never_falls_back_to_the_working_tree():
+    from engine.github_gateway import GitHubError, pr_base_reader
+
+    def unreachable(rel):
+        raise GitHubError("GITHUB_UNREACHABLE", f"read {rel}@{DEMO_BASE}: ConnectionError")
+
+    w = PrBaseCpuWorld(reader=unreachable)
+    assert (w.result["status"], w.result["reason_code"]) == (pp.FAILED, "BASE_UNAVAILABLE"), w.result
+    assert "GITHUB_UNREACHABLE" in w.result["reason_detail"] and base._rows(w.SF)[0].unified_diff is None
+    # A FAILED proposal does not use up the diagnosis: once GitHub answers, a new run validates on the PR base.
+    again = w.propose(pr_base_reader(w.github, w.env))
+    assert again["status"] == pp.VALIDATED, again
+    assert next(r for r in base._rows(w.SF) if r.status == pp.VALIDATED).base["branch"] == DEMO_BASE
+
+    missing = PrBaseCpuWorld(env={"REMEDIATION_BASE_BRANCH": "demo/does-not-exist"})
+    assert (missing.result["status"], missing.result["reason_code"]) == (pp.FAILED, "BASE_UNAVAILABLE")
+    assert "BASE_BRANCH_MISSING" in missing.result["reason_detail"]
+
+    class Tampered(wft.FakeGitHub):
+        def get_file(self, path, ref):                                  # content does not match its blob
+            return MERGED_BASE.encode(), "0" * 40
+
+    gateway = Tampered(base.MANIFEST_LF.encode())
+    gateway._commit(DEMO_BASE, {base.REL: MERGED_BASE.encode()})
+    tampered = PrBaseCpuWorld(reader=pr_base_reader(gateway, {"REMEDIATION_BASE_BRANCH": DEMO_BASE})).result
+    assert (tampered["status"], tampered["reason_code"]) == (pp.FAILED, "BASE_UNAVAILABLE"), tampered
+    assert "BASE_UNREADABLE" in tampered["reason_detail"]
+
+    reads = []
+
+    def moving(rel):            # the base branch changes while the proposal is being validated
+        reads.append(rel)
+        text = MERGED_BASE if len(reads) == 1 else MERGED_BASE.replace('memory: "200Mi"', 'memory: "300Mi"')
+        return text.encode(), (("source", "pr_base"), ("branch", DEMO_BASE), ("commit_sha", f"c{len(reads)}"))
+
+    moved = PrBaseCpuWorld(reader=moving)
+    assert (moved.result["status"], moved.result["reason_code"]) == (pp.FAILED, "BASE_CHANGED"), moved.result
+    print("✅ PASS: PR base unreachable, missing, tampered or moving → FAILED, never a working-tree diff")
+
+
+def test_github_errors_at_every_pr_step_block_then_retry_without_duplicates():
+    from engine.github_gateway import GitHubError
+
+    for op in ("find_pr", "branch_head", "get_file", "create_branch", "put_file", "create_pr"):
+        w = PrBaseCpuWorld()
+        real, failed = getattr(w.github, op), []
+
+        def flaky(*a, _real=real, _op=op, **kw):
+            if not failed:
+                failed.append(_op)
+                raise GitHubError("GITHUB_API_ERROR", f"{_op}: HTTP 502 Bad Gateway")
+            return _real(*a, **kw)
+
+        setattr(w.github, op, flaky)
+        run, _ = w.approve()
+        view = w.advance(run["id"])
+        assert view["stage"] == wf.APPROVED and view["blocked_code"] == "GITHUB_API_ERROR", (op, view["stage"])
+        assert "HTTP 502" in view["blocked_detail"] and view["failure"] is None and w.github.prs == [], op
+        view = w.advance(run["id"])                                    # the retry continues where it stopped
+        assert view["stage"] == wf.PR_OPEN and view["blocked_code"] is None, (op, view)
+        assert len(w.github.prs) == 1 and w.github.prs[0]["base_ref"] == DEMO_BASE, op
+        assert w.writes().count("create_branch") == 1 and w.writes().count("put_file") == 1, (op, w.writes())
+        assert w.advance(run["id"])["stage"] == wf.PR_OPEN and len(w.github.prs) == 1, op       # no duplicate PR
+        branch = w.github.prs[0]["head_ref"]
+        assert w.github.branches[branch][base.REL].decode() == MERGED_BASE.replace(base.CPU_LINE,
+                                                                                   '            cpu: "1"'), op
+        assert w.github.branches["main"] == w.main_before, op
+        blocked = [e for e in view["audit_log"] if e["event"] == "STEP_BLOCKED"]
+        assert blocked and blocked[0]["code"] == "GITHUB_API_ERROR", op
+    print("✅ PASS: a GitHub error at find/base/read/branch/commit/PR blocks, then one branch, one commit, one PR")
+
+
+def test_partial_branch_with_unexpected_content_is_never_reused():
+    w = PrBaseCpuWorld()
+    branch = f"autofixops/remediation-{str(w.proposal_id)[:8]}"
+    w.github._commit(branch, {base.REL: b"apiVersion: apps/v1\nkind: Deployment\n"})   # someone else's commit
+    run, _ = w.approve()
+    view = w.advance(run["id"])
+    assert view["stage"] == wf.APPROVED and view["blocked_code"] == "BRANCH_CONFLICT", view
+    assert w.github.prs == [] and "put_file" not in w.writes()
+    print("✅ PASS: a leftover branch with other content blocks (BRANCH_CONFLICT); nothing is overwritten")
+
+
+def test_human_approval_is_mandatory_and_bound_to_the_displayed_diff():
+    from pydantic import ValidationError
+
+    from api.remediation import DecisionIn
+
+    w = PrBaseCpuWorld()
+    row = base._rows(w.SF)[0]
+    assert w.runs() == [] and w.writes() == []                     # a VALIDATED proposal alone does nothing
+    assert w.incident().status == IncidentStatus.DIAGNOSED
+    try:
+        wf.decide(w.SF, w.incident_id, w.proposal_id, wf.APPROVED, wft.ACTOR, None, now=w.clock(),
+                  diff_sha256="0" * 64)
+        raise AssertionError("a different diff was approved")
+    except wf.WorkflowError as exc:
+        assert exc.code == "PROPOSAL_CHANGED", exc.code
+    assert w.runs() == [] and w.incident().status == IncidentStatus.DIAGNOSED
+    run, changed = wf.decide(w.SF, w.incident_id, w.proposal_id, wf.APPROVED, wft.ACTOR, None, now=w.clock(),
+                             diff_sha256=row.diff_sha256)
+    assert changed and run["stage"] == wf.APPROVED and run["proposal_id"] == str(w.proposal_id)
+    audit = run["audit_log"][0]
+    assert (audit["event"], audit["diff_sha256"], audit["proposal_id"]) == ("HUMAN_APPROVED", row.diff_sha256,
+                                                                            str(w.proposal_id))
+    for bad in ("x" * 64, "ABC", "0" * 63):
+        try:
+            DecisionIn(proposal_id=w.proposal_id, diff_sha256=bad)
+            raise AssertionError(bad)
+        except ValidationError:
+            pass
+    print("✅ PASS: no run without a human decision; approval refused unless it names the displayed diff")
+
+
+def test_telemetry_ignores_readings_from_before_the_last_restart():
+    from engine import telemetry as tel
+
+    def fetcher(uptime):
+        seen = []
+
+        def fetch(query):
+            seen.append(query)
+            if query.startswith("time() - process_start_time_seconds"):
+                return [] if uptime is None else [{"metric": {}, "value": [0, str(uptime)]}]
+            if "container_memory" in query or "container_cpu" in query:
+                return []
+            if query.startswith("deriv("):
+                return [{"metric": {}, "value": [0, str(40 * 1024 * 1024 / 60)]}]
+            return [{"metric": {}, "value": [0, "100000000"]}]
+        return fetch, seen
+
+    # A process that started 150 s ago: both windows shrink to its lifetime minus a margin.
+    fetch, seen = fetcher(150)
+    out = tel.collect_telemetry(fetch, {"namespace": "autofixops"}, job="autofixops-target")
+    assert out["source"] == "process_metrics" and out["process_uptime_s"] == 150
+    assert "[130s]" in out["queries"]["memory"] and "[130s]" in out["queries"]["memory_growth"]
+    assert out["memory_growth_mib_per_min"] == 40.0
+
+    # Older than the slope window but younger than the peak window: only the peak window shrinks.
+    fetch, _ = fetcher(260)
+    q = tel.collect_telemetry(fetch, {"namespace": "autofixops"}, job="autofixops-target")["queries"]
+    assert "[240s]" in q["memory"] and f"[{tel.GROWTH_WINDOW}]" in q["memory_growth"]
+
+    # Long-running, unknown, or too young to measure: the usual windows.
+    for uptime in (3600, None, 10):
+        fetch, _ = fetcher(uptime)
+        q = tel.collect_telemetry(fetch, {"namespace": "autofixops"}, job="autofixops-target")["queries"]
+        assert f"[{tel.WINDOW}]" in q["memory"] and f"[{tel.GROWTH_WINDOW}]" in q["memory_growth"], uptime
+    print("PASS: memory peak and growth are measured over the current process only after a recent restart")
 
 
 if __name__ == "__main__":

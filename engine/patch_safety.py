@@ -136,13 +136,16 @@ class SafeRead:
     sha256_lf: str
     git_blob_sha: str
     mtime_ns: int
+    origin: tuple = ()   # (key, value) pairs describing where the bytes came from; empty = working tree
 
     def base_record(self) -> dict:
-        return {
+        record = {
             "source": "working_tree", "eol": self.eol, "size": self.size,
             "sha256_raw": self.sha256_raw, "sha256_lf": self.sha256_lf,
             "git_blob_sha": self.git_blob_sha,
         }
+        record.update(dict(self.origin))
+        return record
 
 
 def _walk_components(repo_root: Path, rel: str) -> tuple:
@@ -196,6 +199,16 @@ def read_allowlisted_file(repo_root, rel: str) -> SafeRead:
                  and (not st.st_ino or not fst.st_ino or st.st_ino == fst.st_ino))
     if not same_file:
         raise PatchSafetyError("TARGET_UNREADABLE", "file changed between lstat and open")
+    return safe_read_bytes(rel, raw, mtime_ns=st.st_mtime_ns)
+
+
+def safe_read_bytes(rel: str, raw: bytes, mtime_ns: int = 0, origin: tuple = ()) -> SafeRead:
+    """The content checks of read_allowlisted_file for bytes that did not come from the working tree
+    (the file at the PR base branch): size, encoding, line endings and hidden characters."""
+    validate_repo_relative_path(rel)
+    if not isinstance(raw, (bytes, bytearray)):
+        raise PatchSafetyError("TARGET_UNREADABLE", "file content is not bytes")
+    raw = bytes(raw)
     if len(raw) > MAX_MANIFEST_BYTES:
         raise PatchSafetyError("TARGET_TOO_LARGE", f"> {MAX_MANIFEST_BYTES} bytes")
     if raw.startswith(b"\xef\xbb\xbf"):
@@ -222,7 +235,7 @@ def read_allowlisted_file(repo_root, rel: str) -> SafeRead:
     return SafeRead(
         rel=rel, text=text, text_lf=text_lf, eol="CRLF" if crlf else "LF", size=len(raw),
         sha256_raw=hashlib.sha256(raw).hexdigest(), sha256_lf=hashlib.sha256(lf_bytes).hexdigest(),
-        git_blob_sha=git_blob_sha(lf_bytes), mtime_ns=st.st_mtime_ns,
+        git_blob_sha=git_blob_sha(lf_bytes), mtime_ns=mtime_ns, origin=tuple(origin),
     )
 
 

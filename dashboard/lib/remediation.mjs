@@ -124,6 +124,33 @@ export function diffLines(diff) {
   }));
 }
 
+// The backend replaces the model's recommended action when code-collected evidence contradicts it
+// (engine/ai_diagnostics.py correct_proposed_action). The correction is always shown, never hidden.
+export function actionCorrection(report) {
+  const c = report?.action_correction;
+  if (!c?.applied || !c.from?.type || !c.to?.type) return null;
+  return {
+    from: c.from.type,
+    to: c.to.type,
+    text: `Corrected by AutoFixOps code: the model recommended ${c.from.type}, but the measured evidence `
+      + `calls for ${c.to.type}.`,
+  };
+}
+
+// Same for the classification (engine/ai_diagnostics.py correct_incident_type): the model's original
+// classification is kept in the report and shown next to the corrected one.
+export function classificationCorrection(report) {
+  const c = report?.classification_correction;
+  if (!c?.applied || !c.from || !c.to) return null;
+  return {
+    from: c.from,
+    to: c.to,
+    text: `Corrected by AutoFixOps code: the model classified ${c.from}; Kubernetes evidence `
+      + `(${c.evidence?.waiting_reason || '?'}, ${c.evidence?.last_termination_reason || '?'} with `
+      + `${c.evidence?.restart_count ?? '?'} restarts) shows ${c.to}.`,
+  };
+}
+
 // Splits what the model was given into incident telemetry (code-derived facts) vs general runbook guidance.
 export function evidenceView(proposal) {
   const evidence = proposal?.evidence || {};

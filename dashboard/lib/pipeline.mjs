@@ -87,8 +87,8 @@ export const CHAOS_FAULTS = [
     local: { desc: 'Calls /leak on the local process once (+10 MB).', outcome: 'a ChaosInjection incident' } },
   { id: 'cpu_spike', name: 'CPU Spike', icon: '🔥', severity: 'MEDIUM',
     kubernetes: { desc: 'Background work needs 130% of the CPU limit: its backlog grows, readiness fails and the pod leaves service (Running, 0/1 Ready).',
-      outcome: 'TargetAppDown alert; CPU limit increase (2x) after approval and merge' },
-    local: { desc: 'Calls /cpu on the local process (a busy loop in one thread).', outcome: 'a ChaosInjection incident' } },
+      outcome: 'TargetAppCPUStarved alert (the pod stays scraped while not ready); CPU limit increase (2x) after approval and merge' },
+    local: { desc: 'Calls /cpu on the local process (a busy loop in one thread).', outcome: 'no incident unless Prometheus measures CPU at a CPU limit (the local process has none)' } },
   { id: 'crash_loop', name: 'Crash Loop', icon: '💀', severity: 'HIGH',
     kubernetes: { desc: 'Start-up needs more memory than the limit: OOMKilled at every start, CrashLoopBackOff.',
       outcome: 'TargetAppDown alert; memory limit increase after approval and merge' },
@@ -101,6 +101,24 @@ export function chaosMode(k8s) {
 }
 
 // ─── Stage 3-4 panel helpers ───
+
+// What the merged pull request's content check says. It runs only after CI has passed, so until then
+// the answer is "not checked yet", never "differs".
+export function mergedContentLabel(github) {
+  if (!github?.merged) return null;
+  if (github.merged_content_matches === true) return 'content matches';
+  if (github.merged_content_matches === false) return 'content DIFFERS';
+  return 'content check after CI';
+}
+
+// The badge for a run: a merged PR that is still waiting for CI is no longer "waiting for merge".
+export function runStageInfo(run) {
+  if (!run) return null;
+  if (run.stage === 'PR_OPEN' && run.github?.merged) {
+    return { label: 'PULL REQUEST MERGED — WAITING FOR CI', color: 'var(--info)' };
+  }
+  return RUN_STAGE_INFO[run.stage] || { label: run.stage, color: 'var(--text-secondary)' };
+}
 
 export const RUN_STAGE_INFO = {
   APPROVED: { label: 'APPROVED — PREPARING PULL REQUEST', color: 'var(--info)' },
@@ -121,7 +139,12 @@ const BLOCKED_TEXT = {
   DEPLOY_CONFIG_INVALID: 'The deployment settings are incomplete or invalid.',
   VERIFY_CONFIG_INVALID: 'The verification settings are incomplete or invalid (VERIFY_HEALTH_URL is required).',
   TARGET_NOT_ALLOWLISTED: 'This Deployment is not in DEPLOY_ALLOWED_TARGETS.',
-  SHADOW_MODE: 'Shadow mode never deploys. Set SHADOW_MODE=false and the system mode to ACTIVE to deploy.',
+  // Recorded by earlier versions. Changing the system mode no longer deploys anything.
+  SHADOW_MODE: 'Shadow mode never deploys automatically. Deployment now needs an explicit per-run authorization; changing the system mode does not deploy.',
+  DEPLOY_AUTHORIZATION_REQUIRED: 'Nothing deploys automatically. An approver must explicitly authorize this exact run, merge commit and change (deployment authorization API). Retry and changing the system mode do not deploy.',
+  DEPLOY_AUTHORIZATION_USED: 'The deployment authorization was already used by a deployment attempt. A new explicit authorization is required.',
+  DEPLOY_AUTHORIZATION_EXPIRED: 'The deployment authorization expired before the deployment started. A new explicit authorization is required.',
+  DEPLOY_AUTHORIZATION_INVALID: 'The run no longer matches its deployment authorization (merge commit, patch, target or change differ). Nothing was deployed; a new authorization is required.',
   SYSTEM_DISABLED: 'The kill switch is DISABLED.',
   TARGET_BUSY: 'Another remediation is deploying to the same target; this one will retry automatically.',
   CLUSTER_UNREACHABLE: 'kubectl could not reach the cluster (check DEPLOY_KUBE_CONTEXT and that Kubernetes is running).',
@@ -134,6 +157,33 @@ const BLOCKED_TEXT = {
 export function blockedText(code, detail) {
   if (!code) return '';
   return BLOCKED_TEXT[code] || detail || code.replace(/_/g, ' ').toLowerCase();
+}
+
+// Why a finished run failed (run.failure from the backend, taken from the event that ended the run).
+const FAILURE_TEXT = {
+  BASE_CHANGED: 'The manifest on the PR base branch is not the file this patch was validated against (for example an earlier remediation was merged into it). Nothing was pushed: a new diagnosis and proposal against the current base, and a new approval, are needed.',
+  PATCH_MISMATCH: 'The stored diff does not rebuild the validated file. Nothing was pushed.',
+  BASE_BRANCH_MISSING: 'The configured PR base branch does not exist. Nothing was pushed.',
+  CI_FAILED: 'The pull request was merged but GitHub Actions failed on it. Nothing was deployed.',
+  MERGED_CONTENT_MISMATCH: 'The merged manifest differs from the approved patch. Nothing was deployed.',
+  CHANGE_REVERTED_ON_BASE: 'The pull request was merged, but its change was then reverted on the base branch (for example with the Revert button on GitHub). Nothing was deployed.',
+  PR_CLOSED_UNMERGED: 'The pull request was closed without merging. Nothing was deployed.',
+  DRIFT_DETECTED: 'The live value was changed by someone else. Nothing was deployed.',
+  ROLLED_BACK: 'The change did not recover the target and was rolled back.',
+  ROLLBACK_FAILED: 'The change failed and the rollback also failed: manual action is required.',
+};
+const STEP_LABEL = { pr: 'GitHub pull request', merge: 'PR merge', deploy: 'controlled deployment', verify: 'recovery verification' };
+
+export function failureInfo(run) {
+  const f = run?.failure;
+  if (!run?.final || !f) return null;
+  return {
+    step: f.step || null,
+    stepLabel: STEP_LABEL[f.step] || 'remediation',
+    code: f.code,
+    text: FAILURE_TEXT[f.code] || FAILURE_TEXT[f.event] || 'The run stopped without a verified fix.',
+    detail: f.detail || '',
+  };
 }
 
 /** Ordered Stage 3-4 steps with a backend-confirmed state each. */
@@ -158,10 +208,12 @@ export function runSteps(run) {
     deploy: Boolean(dep.patched && dep.rollout && dep.rollout.returncode === 0),
     verify: ver.result === 'PASSED',
   };
+  const failedAt = run.final ? run.failure?.step : null;   // the step that ended a failed run
   let activeSet = false;
   return steps.map((s) => {
     let state = done[s.key] ? 'completed' : 'idle';
     if (skipped && (s.key === 'pr' || s.key === 'merge')) state = 'skipped';
+    if (failedAt) return { ...s, state: s.key === failedAt ? 'failed' : state };
     if (state === 'idle' && !activeSet && !run.final) { state = run.blocked_code ? 'warning' : 'active'; activeSet = true; }
     if (state === 'idle' && !activeSet && run.final) { state = 'failed'; activeSet = true; }
     return { ...s, state };

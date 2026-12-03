@@ -4,7 +4,8 @@ GitHub gateway for Stage 3 (pull requests only).
 A thin wrapper over PyGithub with exactly the operations the remediation
 workflow needs, so the workflow can be tested with an in-memory fake that has
 the same methods. It never merges, never pushes to the default branch and never
-force-updates anything.
+force-updates anything. PRs target REMEDIATION_BASE_BRANCH when it is set,
+otherwise the repository's default branch (see resolve_base_branch).
 
 Credentials come from api.config_helpers.get_github_credentials (Fernet-encrypted
 service-account token in Postgres, else GITHUB_TOKEN in .env). Tokens are never
@@ -12,9 +13,14 @@ logged or stored in workflow records.
 """
 
 import logging
+import os
+import re
 from typing import Optional
 
 logger = logging.getLogger("autofixops")
+
+# A plain branch name: no leading "-" or "/", no "..", "//", trailing "/" or ".lock".
+_BRANCH_NAME = re.compile(r"^(?![-/])(?!.*\.\.)(?!.*//)(?!.*/$)(?!.*\.lock$)[A-Za-z0-9._/-]{1,200}$")
 
 
 class GitHubError(RuntimeError):
@@ -23,6 +29,50 @@ class GitHubError(RuntimeError):
     def __init__(self, code: str, detail: str):
         super().__init__(f"{code}: {detail}")
         self.code, self.detail = code, detail
+
+
+def configured_base_branch(env=None) -> Optional[str]:
+    """The branch remediation PRs (and revert/rollback PRs) target: REMEDIATION_BASE_BRANCH, or None
+    when unset, meaning the repository's default branch. A demo can point this at a branch whose
+    merges trigger no deployment workflow. Raises GitHubError(BASE_BRANCH_INVALID) for a value that
+    is not a plain branch name."""
+    env = os.environ if env is None else env
+    name = (env.get("REMEDIATION_BASE_BRANCH") or "").strip()
+    if not name:
+        return None
+    if not _BRANCH_NAME.match(name):
+        raise GitHubError("BASE_BRANCH_INVALID", f"REMEDIATION_BASE_BRANCH {name[:80]!r} is not a plain branch name")
+    return name
+
+
+def resolve_base_branch(gateway, env=None) -> tuple:
+    """(branch name, head commit sha) of the PR base. Raises GitHubError(BASE_BRANCH_MISSING) when
+    the branch does not exist, so nothing is ever opened against an unexpected branch."""
+    name = configured_base_branch(env) or gateway.default_branch()
+    head = gateway.branch_head(name)
+    if not head:
+        raise GitHubError("BASE_BRANCH_MISSING", f"base branch {name!r} does not exist in the repository")
+    return name, head
+
+
+def pr_base_reader(gateway, env=None):
+    """Stage 2 reads the manifest it patches from the PR base, the branch Stage 3 opens the PR against
+    (REMEDIATION_BASE_BRANCH or the default branch), never from the local checkout: once an earlier
+    remediation has been merged into that branch, the checkout no longer holds what the PR will change.
+
+    Returns read(rel) -> (raw bytes, origin pairs). Raises GitHubError when the base cannot be read or
+    the content does not hash to the blob GitHub reports; the caller must not fall back to another file."""
+    from engine.patch_safety import git_blob_sha
+
+    def read(rel: str) -> tuple:
+        name, head = resolve_base_branch(gateway, env)
+        content, blob = gateway.get_file(rel, head)
+        if not isinstance(content, (bytes, bytearray)) or git_blob_sha(bytes(content)) != blob:
+            raise GitHubError("BASE_UNREADABLE", f"{rel}@{name} does not match its git blob {str(blob)[:12]}")
+        return bytes(content), (("source", "pr_base"), ("branch", name), ("commit_sha", head),
+                                ("remote_blob_sha", blob))
+
+    return read
 
 
 def _pr_dict(pr) -> dict:
@@ -101,8 +151,16 @@ class PyGithubGateway:
         """GitHub Actions runs for a commit (needs Actions: read)."""
         runs = self._call(f"list workflow runs for {head_sha[:7]}",
                           lambda: list(self.repo.get_workflow_runs(head_sha=head_sha)))
-        return [{"name": r.name, "event": r.event, "status": r.status, "conclusion": r.conclusion,
-                 "url": r.html_url} for r in runs]
+        if runs:
+            return [{"name": r.name, "event": r.event, "status": r.status, "conclusion": r.conclusion,
+                     "url": r.html_url} for r in runs]
+        # GitHub's workflow-run search can return nothing for a commit whose run exists and finished
+        # (2 Dec 2026, PR #25: the run was listed for the repository but not found by head_sha, so
+        # the workflow waited on CI_PENDING for good). The commit's check runs are the same jobs.
+        checks = self._call(f"list check runs for {head_sha[:7]}",
+                            lambda: list(self.repo.get_commit(head_sha).get_check_runs()))
+        return [{"name": c.name, "event": "check_run", "status": c.status, "conclusion": c.conclusion,
+                 "url": c.html_url} for c in checks]
 
     def get_pr(self, number: int) -> dict:
         return _pr_dict(self._call(f"read pull request #{number}", lambda: self.repo.get_pull(number)))

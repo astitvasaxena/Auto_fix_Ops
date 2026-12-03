@@ -8,6 +8,13 @@ from prometheus_client.core import CounterMetricFamily, GaugeMetricFamily
 
 app = FastAPI(title="AutoFixOps Target App")
 work = {"backlog_s": 0.0}   # unprocessed background work (CPU Spike chaos), see _process_work
+READY_MAX_BACKLOG_S = 15.0   # /ready fails above this much unprocessed work (seconds of arrivals)
+
+
+def readiness():
+    """(ready, backlog seconds): the one readiness decision, used by /ready and target_app_ready."""
+    backlog = round(work["backlog_s"], 1)
+    return backlog <= READY_MAX_BACKLOG_S, backlog
 
 
 class PortableProcessCollector:
@@ -40,6 +47,19 @@ def _read(path):
         return None
 
 
+def cpu_throttling(cpu_stat):
+    """cgroup v2 cpu.stat -> (periods, throttled periods, throttled seconds), or None. The kernel counts
+    every CFS period in which the container used its whole CPU quota and had to wait."""
+    values = {}
+    for line in (cpu_stat or "").splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[1].isdigit():
+            values[parts[0]] = int(parts[1])
+    if "nr_periods" not in values or "nr_throttled" not in values or "throttled_usec" not in values:
+        return None
+    return values["nr_periods"], values["nr_throttled"], values["throttled_usec"] / 1e6
+
+
 def cpu_limit_cores(cpu_max):
     """cgroup v2 cpu.max ("50000 100000" -> 0.5 cores; "max 100000" -> None)."""
     parts = (cpu_max or "").split()
@@ -64,8 +84,19 @@ class ContainerLimitCollector:
         cores = cpu_limit_cores(_read("/sys/fs/cgroup/cpu.max"))
         if cores:
             yield GaugeMetricFamily("target_app_cpu_limit_cores", "Container CPU limit in cores.", value=cores)
+            throttling = cpu_throttling(_read("/sys/fs/cgroup/cpu.stat"))
+            if throttling:
+                periods, throttled, seconds = throttling
+                yield CounterMetricFamily("target_app_cpu_periods", "CFS periods with CPU use (cgroup cpu.stat).",
+                                          value=periods)
+                yield CounterMetricFamily("target_app_cpu_throttled_periods",
+                                          "CFS periods in which the CPU limit stopped the container.", value=throttled)
+                yield CounterMetricFamily("target_app_cpu_throttled_seconds",
+                                          "Time the container waited because of its CPU limit.", value=seconds)
         yield GaugeMetricFamily("target_app_work_backlog_seconds",
                                 "Unprocessed background work, in seconds of arrivals.", value=work["backlog_s"])
+        yield GaugeMetricFamily("target_app_ready", "1 while /ready answers 200, 0 while it answers 503.",
+                                value=1 if readiness()[0] else 0)
 
 
 REGISTRY.register(ContainerLimitCollector())
@@ -89,8 +120,7 @@ cpu_stress_flag = False
 #
 # RESPONSE_CACHE_ENABLED is a feature flag set in deployment.yaml (version-controlled, default
 # true), not by chaos. Turning the cache off is a reviewed change to the manifest that stops the
-# leak while the fault is still set.
-READY_MAX_BACKLOG_S = 15.0   # /ready fails above this much unprocessed work (seconds of arrivals)
+# leak while the fault is still set. READY_MAX_BACKLOG_S (top of the file) is the readiness threshold.
 
 
 def response_cache_enabled():
@@ -176,8 +206,8 @@ def health():
 @app.get("/ready")
 def ready(response: Response):
     """Readiness: not ready while the background work is too far behind to serve traffic."""
-    backlog = round(work["backlog_s"], 1)
-    if backlog > READY_MAX_BACKLOG_S:
+    is_ready, backlog = readiness()
+    if not is_ready:
         response.status_code = 503
         print(f"[target-app] not ready: {backlog}s of background work is waiting for CPU", flush=True)
         return {"status": "overloaded", "work_backlog_seconds": backlog}
