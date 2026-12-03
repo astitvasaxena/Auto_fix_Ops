@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Idempotent. Run as root on the host: installs a single-node k3s cluster, puts the target app in
 # it, and writes a least-privilege kubeconfig for AutoFixOps. Safe to re-run on every deploy:
-# it never overwrites a live Deployment or chaos ConfigMap (remediation PRs manage those).
+# it never overwrites a live Deployment or chaos ConfigMap (remediation PRs manage those), except
+# when deploy/target-reset carries a new reset id (see "Demo reset" below).
 set -euo pipefail
 # Run via sudo from the repo checkout: keep kubectl's cache in root's home, never inside the repo
 # (a root-owned .kube in the build context makes `docker compose build` fail for the deploy user).
@@ -30,6 +31,20 @@ $K apply -f "$APP/namespace.yaml" >/dev/null
 $K -n $NS get configmap target-app-chaos >/dev/null 2>&1 || $K apply -f "$APP/chaos-configmap.yaml"
 $K -n $NS get deployment autofixops-target-app >/dev/null 2>&1 || $K apply -f "$APP/deployment.yaml"
 $K apply -f "$APP/service-nodeport.yaml" >/dev/null
+
+# Demo reset. deploy/target-reset holds a reset id; when a merged PR changes it, the chaos fault is
+# cleared and the target goes back to the manifest in this checkout (the same PR sets its values).
+# Without a new id the live Deployment is left alone, as above: AutoFixOps rolls out remediations
+# itself, and applying a merged manifest here first would make its rollout find the value already
+# changed (DRIFT_DETECTED). Do not merge a reset while a remediation run is still open.
+RESET_FILE="$ROOT/deploy/target-reset"
+RESET_DONE=/opt/autofixops/target-reset.applied
+if [ -s "$RESET_FILE" ] && ! cmp -s "$RESET_FILE" "$RESET_DONE" 2>/dev/null; then
+  $K apply -f "$APP/chaos-configmap.yaml" >/dev/null
+  $K apply -f "$APP/deployment.yaml" >/dev/null
+  mkdir -p /opt/autofixops && cp "$RESET_FILE" "$RESET_DONE"
+  echo "target reset to the manifest (reset id: $(head -c 60 "$RESET_FILE" | tr -d '\r\n'))"
+fi
 $K -n $NS rollout status deployment/autofixops-target-app --timeout=180s
 
 # Least privilege: AutoFixOps may only touch the one namespace, and only what it needs.
