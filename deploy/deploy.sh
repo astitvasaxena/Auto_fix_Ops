@@ -93,6 +93,12 @@ for i in $(seq 1 60); do
 done
 [ "$($DC ps --format '{{.Health}}' api)" = "healthy" ] || { $DC logs --tail=80 api; echo "api not healthy"; exit 1; }
 
+# nginx resolves the api and dashboard containers once, when it starts. A rebuild gives them new
+# addresses, and a proxy that was not recreated keeps the old ones: every /api/ call then returns
+# 502 (3 Dec 2026). Reloading makes it resolve them again; it does not drop open connections.
+$DC exec -T nginx nginx -s reload
+sleep 2
+
 $DC exec -T api python scripts/migrate_schema.py
 $DC exec -T ollama ollama pull "$(grep '^OLLAMA_MODEL=' $D/.env.prod | cut -d= -f2)"
 $DC exec -T worker python scripts/seed_rag_runbooks.py || echo "WARN: runbook seeding failed (RAG will be empty)"
